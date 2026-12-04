@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApplicationPrepWorkspaceResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "prep_id",
+    "owner_id",
+    "profile_id",
+    "job_id",
+    "status",
+    "job",
+    "verification",
+    "resume_versions",
+    "cover_letter_versions",
+    "question_responses",
+    "exports"
+  ],
+  "properties": {
+    "prep_id": { "type": "string", "minLength": 1 },
+    "owner_id": { "type": "string", "minLength": 1 },
+    "profile_id": { "type": "string", "minLength": 1 },
+    "job_id": { "type": "string", "minLength": 1 },
+    "employer_id": { "type": ["string", "null"] },
+    "decision_id": { "type": ["string", "null"] },
+    "status": {
+      "enum": [
+        "draft",
+        "preparing",
+        "ready_for_review",
+        "approved",
+        "exported",
+        "submitted_externally",
+        "archived"
+      ]
+    },
+    "original_resume_reference": { "type": ["string", "null"] },
+    "original_resume_text": { "type": ["string", "null"] },
+    "candidate_approved_at": { "type": ["string", "null"] },
+    "submitted_confirmed_at": { "type": ["string", "null"] },
+    "submission_note": { "type": ["string", "null"] },
+    "created_at": { "type": "string" },
+    "updated_at": { "type": "string" },
+    "job": { "type": "object" },
+    "employer": { "type": ["object", "null"] },
+    "verification": { "type": "object" },
+    "decision": { "type": ["object", "null"] },
+    "resume_versions": { "type": "array", "items": { "type": "object" } },
+    "cover_letter_versions": { "type": "array", "items": { "type": "object" } },
+    "question_responses": { "type": "array", "items": { "type": "object" } },
+    "exports": { "type": "array", "items": { "type": "object" } }
+  }
+}

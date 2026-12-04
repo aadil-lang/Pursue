@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/profile-version-history-response.schema.json",
+  "title": "ProfileVersionHistoryResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["profile_id", "versions"],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "versions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version_id",
+          "profile_id",
+          "version_number",
+          "profile",
+          "changed_attributes",
+          "change_reason",
+          "created_by_source",
+          "created_at"
+        ],
+        "properties": {
+          "version_id": { "type": "string", "minLength": 1 },
+          "profile_id": { "type": "string", "minLength": 1 },
+          "version_number": { "type": "integer", "minimum": 1 },
+          "profile": { "type": "object" },
+          "changed_attributes": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "change_reason": { "type": ["string", "null"] },
+          "created_by_source": { "type": "string", "minLength": 1 },
+          "created_at": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

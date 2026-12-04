@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/candidate-profile-response.schema.json",
+  "title": "CandidateProfileResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile_id",
+    "owner_id",
+    "current_version",
+    "profile",
+    "traceability",
+    "created_at",
+    "updated_at"
+  ],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "owner_id": { "type": "string", "minLength": 1 },
+    "current_version": { "type": "integer", "minimum": 1 },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "has_resume",
+        "identity",
+        "education",
+        "work_experience",
+        "skills",
+        "domain_capabilities",
+        "projects",
+        "certifications",
+        "career_interests",
+        "target_roles",
+        "preferences",
+        "compensation",
+        "career_goals",
+        "availability"
+      ],
+      "properties": {
+        "has_resume": { "type": "boolean" },
+        "identity": { "type": "object" },
+        "education": { "type": "array" },
+        "work_experience": { "type": "array" },
+        "skills": { "type": "array" },
+        "domain_capabilities": { "type": "array" },
+        "projects": { "type": "array" },
+        "certifications": { "type": "array" },
+        "career_interests": { "type": "array", "items": { "type": "string" } },
+        "target_roles": { "type": "array" },
+        "preferences": { "type": "object" },
+        "compensation": { "type": "object" },
+        "career_goals": { "type": "array" },
+        "availability": { "type": "object" }
+      }
+    },
+    "traceability": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "attribute_path",
+          "evidence_ids",
+          "has_conflicts",
+          "verified_count",
+          "unverified_count"
+        ],
+        "properties": {
+          "attribute_path": { "type": "string", "minLength": 1 },
+          "evidence_ids": { "type": "array", "items": { "type": "string" } },
+          "has_conflicts": { "type": "boolean" },
+          "verified_count": { "type": "integer", "minimum": 0 },
+          "unverified_count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "created_at": { "type": "string", "minLength": 1 },
+    "updated_at": { "type": "string", "minLength": 1 }
+  }
+}

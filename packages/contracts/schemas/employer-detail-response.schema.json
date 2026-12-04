@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EmployerDetailResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "employer",
+    "aliases",
+    "evidence",
+    "latest_snapshot",
+    "research_runs",
+    "linked_jobs"
+  ],
+  "properties": {
+    "employer": { "type": "object" },
+    "aliases": { "type": "array", "items": { "type": "object" } },
+    "evidence": { "type": "array", "items": { "type": "object" } },
+    "latest_snapshot": { "type": ["object", "null"] },
+    "research_runs": { "type": "array", "items": { "type": "object" } },
+    "linked_jobs": { "type": "array", "items": { "type": "object" } }
+  }
+}

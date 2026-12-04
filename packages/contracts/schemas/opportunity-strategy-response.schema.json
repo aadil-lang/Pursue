@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OpportunityStrategyResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "strategy_id",
+    "profile_id",
+    "owner_id",
+    "version",
+    "search_breadth",
+    "experience_flexibility",
+    "compensation_flexibility",
+    "compensation_min_override",
+    "compensation_target_override",
+    "compensation_currency_override",
+    "location_strategy",
+    "allowed_locations",
+    "career_direction",
+    "hard_constraints",
+    "temporary_mode",
+    "temporary_mode_expires_at",
+    "temporary_mode_reason",
+    "previous_settings_snapshot",
+    "created_at",
+    "updated_at"
+  ],
+  "properties": {
+    "strategy_id": { "type": "string", "minLength": 1 },
+    "profile_id": { "type": "string", "minLength": 1 },
+    "owner_id": { "type": "string", "minLength": 1 },
+    "version": { "type": "integer", "minimum": 1 },
+    "search_breadth": { "enum": ["focused", "balanced", "expanded"] },
+    "experience_flexibility": { "enum": ["exact", "adjacent_lower", "entry_or_transition"] },
+    "compensation_flexibility": { "enum": ["non_negotiable_min", "flexible_range", "wider_exploration"] },
+    "compensation_min_override": { "type": ["number", "null"] },
+    "compensation_target_override": { "type": ["number", "null"] },
+    "compensation_currency_override": { "type": ["string", "null"] },
+    "location_strategy": { "enum": ["remote_only", "remote_or_hybrid", "open_to_onsite", "geographic_restricted"] },
+    "allowed_locations": { "type": "array", "items": { "type": "string" } },
+    "career_direction": { "enum": ["target_roles_priority", "include_adjacent_technical", "explore_transferable"] },
+    "hard_constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enforce_work_arrangement",
+        "enforce_location",
+        "enforce_compensation_floor",
+        "enforce_employment_type",
+        "enforce_mandatory_licenses_or_clearances"
+      ],
+      "properties": {
+        "enforce_work_arrangement": { "type": "boolean" },
+        "enforce_location": { "type": "boolean" },
+        "enforce_compensation_floor": { "type": "boolean" },
+        "enforce_employment_type": { "type": "boolean" },
+        "enforce_mandatory_licenses_or_clearances": { "type": "boolean" }
+      }
+    },
+    "temporary_mode": { "enum": ["none", "return_to_employment", "stepping_stone", "temporary_broaden"] },
+    "temporary_mode_expires_at": { "type": ["string", "null"] },
+    "temporary_mode_reason": { "type": ["string", "null"] },
+    "previous_settings_snapshot": { "type": ["object", "null"] },
+    "created_at": { "type": "string", "minLength": 1 },
+    "updated_at": { "type": "string", "minLength": 1 }
+  }
+}

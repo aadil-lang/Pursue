@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/suggestion-extract-response.schema.json",
+  "title": "SuggestionExtractResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "batch_id",
+    "provider",
+    "model_tier",
+    "model_id",
+    "source_reference",
+    "suggestions",
+    "rejected_invalid_count",
+    "warnings"
+  ],
+  "properties": {
+    "batch_id": { "type": "string", "minLength": 1 },
+    "provider": { "type": "string", "enum": ["gemini"] },
+    "model_tier": { "type": "string", "enum": ["lightweight", "primary", "stronger"] },
+    "model_id": { "type": "string", "minLength": 1 },
+    "source_reference": { "type": ["string", "null"] },
+    "suggestions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "suggestion_id",
+          "section",
+          "attribute_path",
+          "claim",
+          "proposed_value",
+          "claim_kind",
+          "source_type",
+          "verification_status",
+          "source_reference",
+          "supporting_excerpt",
+          "confidence",
+          "ambiguity_or_missing_info"
+        ],
+        "properties": {
+          "suggestion_id": { "type": "string", "minLength": 1 },
+          "section": { "type": "string", "minLength": 1 },
+          "attribute_path": { "type": "string", "minLength": 1 },
+          "claim": { "type": "string", "minLength": 1 },
+          "proposed_value": {},
+          "claim_kind": {
+            "type": "string",
+            "enum": ["explicit_statement", "inferred_capability"]
+          },
+          "source_type": { "type": "string", "enum": ["ai_inferred"] },
+          "verification_status": { "type": "string", "enum": ["unverified"] },
+          "source_reference": { "type": ["string", "null"] },
+          "supporting_excerpt": { "type": "string", "minLength": 1 },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "ambiguity_or_missing_info": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "rejected_invalid_count": { "type": "integer", "minimum": 0 },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  }
+}

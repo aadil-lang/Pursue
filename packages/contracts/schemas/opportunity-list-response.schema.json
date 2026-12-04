@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OpportunityListResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile_id",
+    "strategy",
+    "category_counts",
+    "stale_count",
+    "opportunities"
+  ],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "strategy": { "type": "object" },
+    "category_counts": { "type": "object" },
+    "stale_count": { "type": "integer", "minimum": 0 },
+    "opportunities": {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  }
+}

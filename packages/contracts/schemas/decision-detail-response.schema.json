@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DecisionDetailResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "history"],
+  "properties": {
+    "decision": {
+      "type": "object",
+      "required": [
+        "decision_id",
+        "profile_id",
+        "job_id",
+        "pursuit_classification",
+        "recommended_action",
+        "priority_score",
+        "is_stale",
+        "result",
+        "job",
+        "verification"
+      ]
+    },
+    "history": {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  }
+}

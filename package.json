@@ -1,0 +1,15 @@
+{
+  "name": "pursue-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/web",
+    "apps/desktop",
+    "packages/contracts"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace=@pursue/web run dev",
+    "build:web": "npm --workspace=@pursue/web run build",
+    "typecheck:web": "npm --workspace=@pursue/web run typecheck"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApplicationPrepListResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["profile_id", "applications"],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "applications": { "type": "array", "items": { "type": "object" } }
+  }
+}

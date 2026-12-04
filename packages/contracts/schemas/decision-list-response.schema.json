@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DecisionListResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile_id",
+    "classification_counts",
+    "action_counts",
+    "stale_count",
+    "decisions"
+  ],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "classification_counts": { "type": "object" },
+    "action_counts": { "type": "object" },
+    "stale_count": { "type": "integer", "minimum": 0 },
+    "decisions": {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  }
+}

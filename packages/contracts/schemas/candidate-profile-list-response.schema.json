@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/candidate-profile-list-response.schema.json",
+  "title": "CandidateProfileListResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["profiles"],
+  "properties": {
+    "profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "profile_id",
+          "owner_id",
+          "current_version",
+          "profile",
+          "traceability",
+          "created_at",
+          "updated_at"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "InterviewPrepWorkspaceResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "prep_id",
+    "owner_id",
+    "profile_id",
+    "job_id",
+    "status",
+    "job",
+    "verification",
+    "plan",
+    "topics",
+    "insights",
+    "questions",
+    "mock_sessions",
+    "progress"
+  ],
+  "properties": {
+    "prep_id": { "type": "string", "minLength": 1 },
+    "owner_id": { "type": "string", "minLength": 1 },
+    "profile_id": { "type": "string", "minLength": 1 },
+    "job_id": { "type": "string", "minLength": 1 },
+    "employer_id": { "type": ["string", "null"] },
+    "decision_id": { "type": ["string", "null"] },
+    "app_prep_id": { "type": ["string", "null"] },
+    "status": {
+      "enum": ["active", "in_progress", "completed", "archived"]
+    },
+    "created_at": { "type": "string" },
+    "updated_at": { "type": "string" },
+    "job": { "type": "object" },
+    "employer": { "type": ["object", "null"] },
+    "verification": { "type": "object" },
+    "decision": { "type": ["object", "null"] },
+    "plan": {
+      "type": "object",
+      "required": [
+        "technical_requirements",
+        "relevant_skills_and_projects",
+        "behavioral_competencies",
+        "role_responsibilities",
+        "potential_skill_gaps",
+        "employer_and_product_knowledge",
+        "questions_to_ask_interviewer"
+      ]
+    },
+    "topics": { "type": "array" },
+    "insights": { "type": "array" },
+    "questions": { "type": "array" },
+    "mock_sessions": { "type": "array" },
+    "progress": {
+      "type": "object",
+      "required": [
+        "questions_total",
+        "questions_attempted",
+        "completed_topics",
+        "pending_topics",
+        "weak_areas_count",
+        "total_mock_sessions",
+        "total_turns_answered"
+      ]
+    }
+  }
+}

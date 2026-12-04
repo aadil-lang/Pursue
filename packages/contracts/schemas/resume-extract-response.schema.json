@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/resume-extract-response.schema.json",
+  "title": "ResumeExtractionResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "extraction_id",
+    "filename",
+    "document_type",
+    "extracted_text",
+    "character_count",
+    "page_count",
+    "status",
+    "warnings",
+    "metadata"
+  ],
+  "properties": {
+    "extraction_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "filename": {
+      "type": "string",
+      "minLength": 1
+    },
+    "document_type": {
+      "type": "string",
+      "enum": ["pdf", "docx"]
+    },
+    "extracted_text": {
+      "type": "string"
+    },
+    "character_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "page_count": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "status": {
+      "type": "string",
+      "enum": ["EXTRACTED", "OCR_REQUIRED"]
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "metadata": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["title", "author", "subject", "creator"],
+      "properties": {
+        "title": { "type": ["string", "null"] },
+        "author": { "type": ["string", "null"] },
+        "subject": { "type": ["string", "null"] },
+        "creator": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

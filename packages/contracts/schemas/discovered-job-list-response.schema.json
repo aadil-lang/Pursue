@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/discovered-job-list-response.schema.json",
+  "title": "DiscoveredJobListResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["jobs"],
+  "properties": {
+    "jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "job_id",
+          "owner_id",
+          "source_id",
+          "source_kind",
+          "external_listing_id",
+          "canonical_dedup_key",
+          "employer_name",
+          "title",
+          "description",
+          "responsibilities",
+          "qualifications",
+          "location",
+          "work_arrangement",
+          "employment_type",
+          "experience_requirements",
+          "compensation",
+          "application_url",
+          "source_published_at",
+          "first_seen_at",
+          "last_verified_at",
+          "last_changed_at",
+          "status",
+          "content_fingerprint",
+          "raw_metadata",
+          "cross_source_duplicate_count"
+        ],
+        "properties": {
+          "job_id": { "type": "string", "minLength": 1 },
+          "owner_id": { "type": "string", "minLength": 1 },
+          "source_id": { "type": "string", "minLength": 1 },
+          "source_kind": { "type": "string", "enum": ["greenhouse", "lever", "ashby", "career_page"] },
+          "external_listing_id": { "type": "string", "minLength": 1 },
+          "canonical_dedup_key": { "type": "string", "minLength": 1 },
+          "employer_name": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "description": { "type": ["string", "null"] },
+          "responsibilities": { "type": "array", "items": { "type": "string" } },
+          "qualifications": { "type": "array", "items": { "type": "string" } },
+          "location": { "type": ["string", "null"] },
+          "work_arrangement": { "type": "string", "enum": ["remote", "hybrid", "onsite", "flexible", "unknown"] },
+          "employment_type": { "type": ["string", "null"] },
+          "experience_requirements": { "type": ["string", "null"] },
+          "compensation": { "type": ["object", "null"] },
+          "application_url": { "type": "string", "minLength": 1 },
+          "source_published_at": { "type": ["string", "null"] },
+          "first_seen_at": { "type": "string", "minLength": 1 },
+          "last_verified_at": { "type": "string", "minLength": 1 },
+          "last_changed_at": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["active", "updated", "reposted", "expired"] },
+          "content_fingerprint": { "type": "string", "minLength": 1 },
+          "raw_metadata": { "type": "object" },
+          "cross_source_duplicate_count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

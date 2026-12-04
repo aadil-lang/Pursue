@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/gemini-status-response.schema.json",
+  "title": "GeminiStatusResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["provider", "configured", "active", "model_tiers"],
+  "properties": {
+    "provider": { "type": "string", "enum": ["none", "gemini"] },
+    "configured": { "type": "boolean" },
+    "active": { "type": "boolean" },
+    "model_tiers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lightweight", "primary", "stronger"],
+      "properties": {
+        "lightweight": { "type": "string", "minLength": 1 },
+        "primary": { "type": "string", "minLength": 1 },
+        "stronger": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

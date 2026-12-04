@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JobCredibilityResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "job",
+    "employer",
+    "employer_evidence",
+    "latest_verification",
+    "verification_history",
+    "duplicate_relations"
+  ],
+  "properties": {
+    "job": { "type": "object" },
+    "employer": { "type": ["object", "null"] },
+    "employer_evidence": { "type": "array", "items": { "type": "object" } },
+    "latest_verification": { "type": "object" },
+    "verification_history": { "type": "array", "items": { "type": "object" } },
+    "duplicate_relations": { "type": "array", "items": { "type": "object" } }
+  }
+}

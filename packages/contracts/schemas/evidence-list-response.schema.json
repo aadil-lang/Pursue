@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/evidence-list-response.schema.json",
+  "title": "EvidenceListResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["profile_id", "records", "conflicting_attribute_paths"],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "evidence_id",
+          "profile_id",
+          "owner_id",
+          "attribute_path",
+          "claim",
+          "value",
+          "source_type",
+          "source_reference",
+          "supporting_excerpt",
+          "confidence",
+          "verification_status",
+          "supersedes_evidence_id",
+          "resolution_note",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "evidence_id": { "type": "string", "minLength": 1 },
+          "profile_id": { "type": "string", "minLength": 1 },
+          "owner_id": { "type": "string", "minLength": 1 },
+          "attribute_path": { "type": "string", "minLength": 1 },
+          "claim": { "type": "string", "minLength": 1 },
+          "value": {},
+          "source_type": {
+            "type": "string",
+            "enum": [
+              "resume",
+              "user_provided",
+              "user_confirmed",
+              "external_document",
+              "ai_inferred"
+            ]
+          },
+          "source_reference": { "type": ["string", "null"] },
+          "supporting_excerpt": { "type": ["string", "null"] },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "verification_status": {
+            "type": "string",
+            "enum": ["unverified", "confirmed", "disputed", "rejected"]
+          },
+          "supersedes_evidence_id": { "type": ["string", "null"] },
+          "resolution_note": { "type": ["string", "null"] },
+          "created_at": { "type": "string", "minLength": 1 },
+          "updated_at": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "conflicting_attribute_paths": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

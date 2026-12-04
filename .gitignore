@@ -1,0 +1,46 @@
+# Environment Variables
+.env
+.env.local
+.env.*.local
+apps/*/.env
+apps/*/.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+npm-debug.log*
+.tsbuildinfo
+*.tsbuildinfo
+
+# Rust / Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# Local SQLite database & user data (never commit candidate data)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+
+# IDE / OS / Vercel
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.vercel/

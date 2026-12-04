@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pursue.local/schemas/crawl-run-response.schema.json",
+  "title": "CrawlRunResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "source_id",
+    "owner_id",
+    "trigger_type",
+    "status",
+    "started_at",
+    "finished_at",
+    "jobs_seen",
+    "jobs_new",
+    "jobs_updated",
+    "jobs_reposted",
+    "jobs_expired",
+    "duplicates_detected",
+    "warnings",
+    "error_code",
+    "error_message"
+  ],
+  "properties": {
+    "run_id": { "type": "string", "minLength": 1 },
+    "source_id": { "type": "string", "minLength": 1 },
+    "owner_id": { "type": "string", "minLength": 1 },
+    "trigger_type": { "type": "string", "enum": ["manual", "scheduled"] },
+    "status": { "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"] },
+    "started_at": { "type": "string", "minLength": 1 },
+    "finished_at": { "type": ["string", "null"] },
+    "jobs_seen": { "type": "integer", "minimum": 0 },
+    "jobs_new": { "type": "integer", "minimum": 0 },
+    "jobs_updated": { "type": "integer", "minimum": 0 },
+    "jobs_reposted": { "type": "integer", "minimum": 0 },
+    "jobs_expired": { "type": "integer", "minimum": 0 },
+    "duplicates_detected": { "type": "integer", "minimum": 0 },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "error_code": { "type": ["string", "null"] },
+    "error_message": { "type": ["string", "null"] }
+  }
+}
