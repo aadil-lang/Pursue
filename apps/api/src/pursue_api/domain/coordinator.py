@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections import deque
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -135,6 +136,13 @@ class CareerCoordinator:
         self._employer_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._recent_discovery: deque[DiscoveryPipelineSummary] = deque(maxlen=25)
         self._recent_profile: deque[ProfileWorkflowSummary] = deque(maxlen=25)
+        self._workflow_engine: Any | None = None
+        self._durable_mode: bool = False
+
+    def set_workflow_engine(self, engine: Any, *, durable_mode: bool = True) -> None:
+        """Attach durable workflow engine (used in hosted_postgres mode)."""
+        self._workflow_engine = engine
+        self._durable_mode = durable_mode
 
     @staticmethod
     def _now_iso() -> str:
@@ -361,6 +369,84 @@ class CareerCoordinator:
                 )
             )
 
+        if self._durable_mode and self._workflow_engine is not None:
+            idem_key = (
+                self._workflow_engine.build_post_discovery_idempotency_key(run_id)
+                if run_id is not None
+                else f"manual_post_discovery:{owner_id}:{effective_source_id or 'all'}:{uuid.uuid4()}"
+            )
+            wf = self._workflow_engine.enqueue(
+                owner_id=owner_id,
+                profile_id=None,
+                workflow_kind="post_discovery_pipeline",
+                idempotency_key=idem_key,
+                trigger_type=(
+                    "scheduled"
+                    if (crawl_run is not None and crawl_run.trigger_type == "scheduled")
+                    else "manual"
+                ),
+                input_refs={
+                    "source_id": effective_source_id,
+                    "crawl_run_id": run_id,
+                    "check_vacancy_urls": check_vacancy_urls,
+                },
+            )
+            if wf.deduplicated:
+                return await self._record_discovery_summary(
+                    DiscoveryPipelineSummary(
+                        run_id=run_id,
+                        owner_id=owner_id,
+                        source_id=effective_source_id,
+                        status="skipped_duplicate",
+                        warnings=[
+                            f"Durable workflow '{wf.workflow_id}' already handles crawl run '{run_id}'."
+                        ],
+                        started_at=started_at,
+                        finished_at=self._now_iso(),
+                    )
+                )
+            exec_res = await self._workflow_engine.process_workflow_by_id(
+                workflow_id=wf.workflow_id, owner_id=owner_id
+            )
+            wf_final = exec_res.workflow or wf
+            rs = wf_final.result_summary or {}
+            emp_sum = rs.get("employer_resolution_research", {})
+            vac_sum = rs.get("vacancy_verification", {})
+            dec_sum = rs.get("opportunity_decisions", {})
+            wf_warnings = list(rs.get("warnings", []))
+            wf_errors = (
+                [wf_final.last_error_message]
+                if wf_final.last_error_message
+                else []
+            )
+            return await self._record_discovery_summary(
+                DiscoveryPipelineSummary(
+                    run_id=run_id,
+                    owner_id=owner_id,
+                    source_id=effective_source_id,
+                    status=(
+                        "partial_failure"
+                        if (wf_final.status in ("failed", "dead_lettered", "retrying") or rs.get("partial_failure"))
+                        else "completed"
+                    ),
+                    affected_job_ids=[],
+                    employers_resolved=int(emp_sum.get("employers_resolved", 0)),
+                    employers_researched=int(emp_sum.get("employers_researched", 0)),
+                    employers_skipped_fresh=int(emp_sum.get("employers_skipped_fresh", 0)),
+                    employers_failed=int(emp_sum.get("employers_failed", 0)),
+                    vacancies_verified=int(vac_sum.get("vacancies_verified", 0)),
+                    vacancies_failed=int(vac_sum.get("vacancies_failed", 0)),
+                    profiles_processed=int(dec_sum.get("profiles_processed", 0)),
+                    decisions_evaluated=int(dec_sum.get("decisions_evaluated", 0)),
+                    decisions_skipped_fresh=int(dec_sum.get("decisions_skipped_fresh", 0)),
+                    profiles_failed=int(dec_sum.get("profiles_failed", 0)),
+                    warnings=wf_warnings,
+                    errors=wf_errors,
+                    started_at=wf_final.started_at or started_at,
+                    finished_at=wf_final.completed_at or self._now_iso(),
+                )
+            )
+
         run_lock = (
             await self._get_crawl_run_lock(run_id) if run_id is not None else asyncio.Lock()
         )
@@ -562,6 +648,42 @@ class CareerCoordinator:
     ) -> ProfileWorkflowSummary:
         """Refresh relevance & pursuit decisions immediately after profile/strategy updates."""
         started_at = self._now_iso()
+        if self._durable_mode and self._workflow_engine is not None:
+            self._candidate_service.get_profile(profile_id=profile_id, owner_id=owner_id)
+            wf = self._workflow_engine.enqueue(
+                owner_id=owner_id,
+                profile_id=profile_id,
+                workflow_kind="action_queue_refresh",
+                idempotency_key=f"action_queue:{profile_id}:{reason}:{uuid.uuid4()}",
+                trigger_type="manual",
+                input_refs={
+                    "profile_id": profile_id,
+                    "reason": reason,
+                    "force_refresh": force_refresh,
+                    "verify_vacancies": False,
+                    "check_vacancy_urls": False,
+                },
+            )
+            exec_res = await self._workflow_engine.process_workflow_by_id(
+                workflow_id=wf.workflow_id, owner_id=owner_id
+            )
+            wf_final = exec_res.workflow or wf
+            rs = wf_final.result_summary or {}
+            aq_sum = rs.get("action_queue_refresh", {})
+            return await self._record_profile_summary(
+                ProfileWorkflowSummary(
+                    owner_id=owner_id,
+                    profile_id=profile_id,
+                    reason=reason,
+                    status="failed" if wf_final.status in ("failed", "dead_lettered") else "completed",
+                    decisions_evaluated=int(aq_sum.get("decisions_evaluated", 0)),
+                    decisions_skipped_fresh=int(aq_sum.get("decisions_skipped_fresh", 0)),
+                    warnings=list(rs.get("warnings", [])),
+                    errors=[wf_final.last_error_message] if wf_final.last_error_message else [],
+                    started_at=wf_final.started_at or started_at,
+                    finished_at=wf_final.completed_at or self._now_iso(),
+                )
+            )
         prof_lock = await self._get_profile_lock(owner_id, profile_id)
         async with prof_lock:
             self._candidate_service.get_profile(profile_id=profile_id, owner_id=owner_id)
@@ -651,6 +773,51 @@ class CareerCoordinator:
                 )
             )
 
+        if self._durable_mode and self._workflow_engine is not None:
+            wf = self._workflow_engine.enqueue(
+                owner_id=owner_id,
+                profile_id=profile_id,
+                workflow_kind="action_queue_refresh",
+                idempotency_key=f"explicit_action_queue:{profile_id}:{uuid.uuid4()}",
+                trigger_type="manual",
+                input_refs={
+                    "profile_id": profile_id,
+                    "reason": "explicit_action_queue_refresh",
+                    "force_refresh": force_refresh,
+                    "verify_vacancies": verify_vacancies,
+                    "check_vacancy_urls": check_vacancy_urls,
+                },
+            )
+            exec_res = await self._workflow_engine.process_workflow_by_id(
+                workflow_id=wf.workflow_id, owner_id=owner_id
+            )
+            wf_final = exec_res.workflow or wf
+            rs = wf_final.result_summary or {}
+            vac_sum = rs.get("vacancy_verification", {})
+            aq_sum = rs.get("action_queue_refresh", {})
+            wf_warnings = list(rs.get("warnings", []))
+            wf_errors = [wf_final.last_error_message] if wf_final.last_error_message else []
+            return await self._record_profile_summary(
+                ProfileWorkflowSummary(
+                    owner_id=owner_id,
+                    profile_id=profile_id,
+                    reason="explicit_action_queue_refresh",
+                    status=(
+                        "failed"
+                        if wf_final.status in ("failed", "dead_lettered")
+                        else ("partial_failure" if rs.get("partial_failure") else "completed")
+                    ),
+                    vacancies_verified=int(vac_sum.get("vacancies_verified", 0)),
+                    vacancies_failed=int(vac_sum.get("vacancies_failed", 0)),
+                    decisions_evaluated=int(aq_sum.get("decisions_evaluated", 0)),
+                    decisions_skipped_fresh=int(aq_sum.get("decisions_skipped_fresh", 0)),
+                    warnings=wf_warnings,
+                    errors=wf_errors,
+                    started_at=wf_final.started_at or started_at,
+                    finished_at=wf_final.completed_at or self._now_iso(),
+                )
+            )
+
         warnings: list[str] = []
         errors: list[str] = []
         vacancies_verified = 0
@@ -722,6 +889,50 @@ class CareerCoordinator:
         """Explicitly refresh one opportunity end-to-end (employer -> vacancy -> relevance -> decision)."""
         self._candidate_service.get_profile(profile_id=profile_id, owner_id=owner_id)
         job, _ = self._discovery_service.get_job(job_id=job_id, owner_id=owner_id)
+
+        if self._durable_mode and self._workflow_engine is not None and research_employer:
+            wf = self._workflow_engine.enqueue(
+                owner_id=owner_id,
+                profile_id=profile_id,
+                workflow_kind="opportunity_refresh",
+                idempotency_key=self._workflow_engine.build_opportunity_refresh_idempotency_key(
+                    profile_id, job_id, nonce=str(uuid.uuid4())
+                ),
+                trigger_type="manual",
+                input_refs={
+                    "profile_id": profile_id,
+                    "job_id": job_id,
+                    "verify_vacancies": verify_vacancy,
+                    "check_vacancy_urls": check_vacancy_url,
+                    "force_refresh": force_refresh,
+                },
+            )
+            exec_res = await self._workflow_engine.process_workflow_by_id(
+                workflow_id=wf.workflow_id, owner_id=owner_id
+            )
+            wf_final = exec_res.workflow or wf
+            view = self._decision_service.evaluate_single_decision(
+                profile_id=profile_id,
+                job_id=job_id,
+                owner_id=owner_id,
+                force_refresh=False,
+            )
+            rs = wf_final.result_summary or {}
+            vac_sum = rs.get("vacancy_verification", {})
+            dec_sum = rs.get("opportunity_decisions", {})
+            summary = OpportunityRefreshResult(
+                profile_id=profile_id,
+                job_id=job_id,
+                owner_id=owner_id,
+                employer_researched=True,
+                vacancy_verified=bool(int(vac_sum.get("vacancies_verified", 0)) > 0),
+                decision_recomputed=bool(int(dec_sum.get("decisions_evaluated", 0)) > 0),
+                pursuit_classification=view.decision.pursuit_classification,
+                recommended_action=view.decision.recommended_action,
+                priority_score=view.decision.priority_score,
+                warnings=list(rs.get("warnings", [])),
+            )
+            return (view, summary)
 
         warnings: list[str] = []
         employer_researched = False

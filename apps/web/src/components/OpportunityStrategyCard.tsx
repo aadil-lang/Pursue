@@ -25,6 +25,7 @@ interface OpportunityStrategyCardProps {
   profileId: string;
   refreshToken: number;
   onStrategyUpdated?: () => void;
+  isHostedMode?: boolean;
 }
 
 const DEFAULT_HARD_CONSTRAINTS: HardConstraintFlags = {
@@ -39,6 +40,7 @@ export function OpportunityStrategyCard({
   profileId,
   refreshToken,
   onStrategyUpdated,
+  isHostedMode = false,
 }: OpportunityStrategyCardProps) {
   const [strategy, setStrategy] = useState<OpportunityStrategyResponse | null>(null);
   const [history, setHistory] = useState<StrategyVersionResponse[]>([]);
@@ -208,7 +210,9 @@ export function OpportunityStrategyCard({
             </h2>
             <p className="card__subtitle">
               Control search breadth, flexibility trade-offs, temporary modes, and non-negotiable
-              constraints. Changes are versioned locally and never alter your underlying profile evidence.
+              constraints. Changes are versioned{" "}
+              {isHostedMode ? "in your workspace" : "locally"} and never alter your underlying
+              profile evidence.
             </p>
           </div>
           {strategy && (
@@ -216,6 +220,7 @@ export function OpportunityStrategyCard({
           )}
         </div>
 
+        <div className="stack">
         {loading && <p className="muted">Loading Opportunity Strategy...</p>}
 
         {error && (
@@ -231,7 +236,14 @@ export function OpportunityStrategyCard({
         )}
 
         {!loading && strategy && (
-          <div className="stack">
+          <>
+            <div className="excerpt" role="note">
+              <strong>Boundaries &amp; Reversibility:</strong> Soft feedback on individual
+              opportunities never alters your Hard Constraints below. Turning on a Temporary Search
+              Mode snapshots your current permanent settings cleanly so you can revert manually at
+              any time or let an ISO-8601 expiration timestamp automatically restore them.
+            </div>
+
             {strategy.temporary_mode !== "none" && (
               <div className="warning-box">
                 <p className="warning-box__title">
@@ -496,8 +508,9 @@ export function OpportunityStrategyCard({
                 {saving ? "Saving Strategy..." : "Save Opportunity Strategy"}
               </button>
             </div>
-          </div>
+          </>
         )}
+        </div>
       </section>
 
       {history.length > 0 && (

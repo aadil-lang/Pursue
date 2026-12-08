@@ -164,7 +164,7 @@ class EnvOnlyAICredentialStore:
 
 def select_ai_credential_store(settings: Settings) -> AICredentialStore:
     """Select the appropriate AI credential store for the configured environment."""
-    if settings.runtime_mode == "vercel_staging":
+    if settings.runtime_mode in ("vercel_staging", "hosted_postgres"):
         return EnvOnlyAICredentialStore()
 
     if settings.ai_credential_store == "in_memory_test":

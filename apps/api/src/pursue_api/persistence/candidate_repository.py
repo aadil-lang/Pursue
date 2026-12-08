@@ -6,7 +6,10 @@ import json
 import logging
 from typing import Any
 
-from sqlcipher3 import dbapi2 as sqlcipher
+try:
+    from sqlcipher3 import dbapi2 as sqlcipher
+except ImportError:  # pragma: no cover - optional in hosted non-SQLite builds
+    sqlcipher = None  # type: ignore[assignment]
 
 from pursue_api.core.exceptions import (
     DomainValidationError,

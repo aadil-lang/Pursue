@@ -429,9 +429,9 @@ export function EvidenceReviewPanel({
         </div>
 
         {formFeedback && (
-          <p className="muted status-note" role="status">
-            {formFeedback}
-          </p>
+          <div className="save-banner status-note" role="status">
+            <p>{formFeedback}</p>
+          </div>
         )}
 
         <div className="card__actions">

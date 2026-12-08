@@ -164,7 +164,10 @@ def select_api_token_store(settings: Settings) -> APISessionTokenStore:
 
     if settings.api_token_store == "in_memory" or (
         settings.api_token_store == "auto"
-        and (settings.env == "test" or settings.runtime_mode == "vercel_staging")
+        and (
+            settings.env == "test"
+            or settings.runtime_mode in ("vercel_staging", "hosted_postgres")
+        )
     ):
         return InMemoryAPITokenStore(storage_kind="in_memory")
 
@@ -255,12 +258,13 @@ def validate_browser_origin_and_csrf(
     method: str,
     headers: Mapping[str, str],
     allowed_origins: list[str] | frozenset[str],
+    allow_cross_site_get_navigation: bool = False,
 ) -> tuple[int, str, str] | None:
     """Validate Origin and Fetch Metadata headers against configured local origins.
 
     Returns `(status_code, code, message)` when blocked, or `None` when permitted.
     Non-browser clients that omit Origin and Sec-Fetch-Site are not rejected here
-    (they still must authenticate via Bearer session token).
+    (they still must authenticate via Bearer session token or hosted session cookie).
     """
     allowed = {o.strip() for o in allowed_origins if o.strip()}
     upper_method = method.upper()
@@ -271,6 +275,7 @@ def validate_browser_origin_and_csrf(
     origin = origin_raw.strip() if origin_raw is not None else None
     sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
     sec_fetch_mode = (headers.get("sec-fetch-mode") or "").strip().lower()
+    sec_fetch_dest = (headers.get("sec-fetch-dest") or "").strip().lower()
 
     if origin is not None and origin not in allowed:
         return (
@@ -279,7 +284,14 @@ def validate_browser_origin_and_csrf(
             "Request origin is not in the configured local allowlist.",
         )
 
+    is_top_level_doc_nav = (
+        upper_method == "GET"
+        and sec_fetch_mode == "navigate"
+        and sec_fetch_dest in ("document", "")
+    )
     if sec_fetch_site == "cross-site" and (origin is None or origin not in allowed):
+        if allow_cross_site_get_navigation and is_top_level_doc_nav:
+            return None
         return (
             403,
             "cross_site_request_blocked",

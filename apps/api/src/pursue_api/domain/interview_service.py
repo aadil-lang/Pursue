@@ -1033,11 +1033,21 @@ class InterviewPreparationService:
             + "\n</untrusted_external_context>\n"
             + ("<candidate_context>\n" + "\n".join(lines[6:]) + "\n</candidate_context>" if len(lines) > 6 else "")
         )
+        int_categories = [
+            "job_posting_context",
+            "employer_public_summary",
+            "target_role_titles",
+        ]
+        if included_context.get("verified_highlights_included"):
+            int_categories.append("verified_profile_highlights")
         return self._ai_service.prepare_custom_preview(
             owner_id=owner_id,
             raw_text=raw_payload,
             included_context=included_context,
             model_tier=model_tier,
+            consent_purpose="interview_preparation",
+            data_categories=int_categories,  # type: ignore[arg-type]
+            include_document_content=False,
         )
 
     def generate_ai_practice_questions(
@@ -1055,6 +1065,13 @@ class InterviewPreparationService:
         ws = self._get_owned_workspace(
             profile_id=profile_id, prep_id=prep_id, owner_id=owner_id
         )
+        required_categories = [
+            "job_posting_context",
+            "employer_public_summary",
+            "target_role_titles",
+        ]
+        if included_context.get("verified_highlights_included"):
+            required_categories.append("verified_profile_highlights")
         raw_text, _, _ = self._ai_service.consume_consent_and_generate(
             owner_id=owner_id,
             consent_granted=consent_granted,
@@ -1065,6 +1082,9 @@ class InterviewPreparationService:
             user_content=outbound_text,
             response_schema=GeminiPracticeQuestionsEnvelope,
             model_tier=model_tier,
+            consent_purpose="interview_preparation",
+            data_categories=required_categories,  # type: ignore[arg-type]
+            include_document_content=False,
         )
         try:
             envelope = GeminiPracticeQuestionsEnvelope.model_validate_json(raw_text)

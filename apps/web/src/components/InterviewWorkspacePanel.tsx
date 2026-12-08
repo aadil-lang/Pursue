@@ -1,7 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type {
+  ConsentCheckResponse,
+  ConsentDataCategory,
   DecisionListResponse,
   InsightSourceType,
   InterviewPrepWorkspaceResponse,
@@ -13,6 +16,7 @@ import type {
 import {
   addExternalInterviewInsight,
   ApiClientError,
+  checkConsentReadiness,
   createInterviewWorkspace,
   finishMockInterviewSession,
   generateInterviewAI,
@@ -31,6 +35,10 @@ import {
 interface InterviewWorkspacePanelProps {
   profileId: string;
   refreshToken: number;
+  isHostedMode?: boolean;
+  initialJobId?: string;
+  initialPrepId?: string;
+  onNavigateTab?: (tab: "discovery" | "priorities") => void;
 }
 
 const ORIGIN_LABELS: Record<InterviewQuestionOriginKind, { label: string; tone: string }> = {
@@ -52,6 +60,10 @@ const FOCUS_OPTIONS: { value: MockFocusArea; label: string }[] = [
 export function InterviewWorkspacePanel({
   profileId,
   refreshToken,
+  isHostedMode = false,
+  initialJobId,
+  initialPrepId,
+  onNavigateTab,
 }: InterviewWorkspacePanelProps) {
   const [workspaces, setWorkspaces] = useState<InterviewPrepWorkspaceResponse[]>([]);
   const [decisions, setDecisions] = useState<DecisionListResponse | null>(null);
@@ -72,6 +84,31 @@ export function InterviewWorkspacePanel({
 
   const [aiPreview, setAiPreview] = useState<SuggestionPreviewResponse | null>(null);
   const [includeHighlightsAI, setIncludeHighlightsAI] = useState(false);
+  const [aiConsentCheck, setAiConsentCheck] = useState<ConsentCheckResponse | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    const cats: ConsentDataCategory[] = [
+      "job_posting_context",
+      "employer_public_summary",
+      "target_role_titles",
+      ...(includeHighlightsAI ? (["verified_profile_highlights"] as const) : []),
+    ];
+    void checkConsentReadiness(
+      {
+        consent_purpose: "interview_preparation",
+        provider: "gemini",
+        model_tier: "primary",
+        required_categories: cats,
+        include_document_content: false,
+      },
+      controller.signal,
+    )
+      .then(setAiConsentCheck)
+      .catch(() => setAiConsentCheck(null));
+    return () => controller.abort();
+  }, [active?.prep_id, includeHighlightsAI]);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -103,17 +140,28 @@ export function InterviewWorkspacePanel({
         setDecisions(decRes);
         if (wsList.interviews.length > 0) {
           setActive((prev) => {
-            const target = prev
-              ? wsList.interviews.find((w) => w.prep_id === prev.prep_id) ?? wsList.interviews[0]
-              : wsList.interviews[0];
-            syncActive(target);
-            return target;
+            let target = prev
+              ? wsList.interviews.find((w) => w.prep_id === prev.prep_id)
+              : undefined;
+            if (!target && initialPrepId) {
+              target = wsList.interviews.find((w) => w.prep_id === initialPrepId);
+            }
+            if (!target && initialJobId) {
+              target = wsList.interviews.find((w) => w.job_id === initialJobId);
+            }
+            const resolved = target ?? wsList.interviews[0];
+            syncActive(resolved);
+            return resolved;
           });
         } else {
           setActive(null);
         }
         if (decRes.decisions.length > 0) {
-          setSelectedJobId((prev) => prev || decRes.decisions[0].job_id);
+          setSelectedJobId(
+            (prev) => initialJobId || prev || decRes.decisions[0].job_id,
+          );
+        } else if (initialJobId) {
+          setSelectedJobId((prev) => prev || initialJobId);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
@@ -126,7 +174,7 @@ export function InterviewWorkspacePanel({
         setLoading(false);
       }
     },
-    [profileId, syncActive],
+    [initialJobId, initialPrepId, profileId, syncActive],
   );
 
   useEffect(() => {
@@ -217,11 +265,13 @@ export function InterviewWorkspacePanel({
             <h2 className="card__title">Interview Intelligence &amp; Preparation</h2>
             <p className="card__subtitle">
               Role-specific study plans, evidence-grounded project questions, public insight
-              provenance, and adaptive local mock interviews. Predicted questions are never
-              presented as confirmed employer questions.
+              provenance, and adaptive mock interviews. Predicted questions are never presented as
+              confirmed employer questions.
             </p>
           </div>
-          <span className="badge badge--ok">Local-First &amp; SQLCipher Protected</span>
+          <span className="badge badge--ok">
+            {isHostedMode ? "PostgreSQL + KMS Protected" : "Local-First & SQLCipher Protected"}
+          </span>
         </div>
 
         <div className="form-grid">
@@ -231,14 +281,15 @@ export function InterviewWorkspacePanel({
             </label>
             <select
               id="interview-job-select"
-              className="field__input"
+              className="input"
               value={selectedJobId}
               onChange={(e) => setSelectedJobId(e.target.value)}
             >
+              <option value="">-- Select prioritized opportunity --</option>
               {decisions?.decisions.map((d) => (
                 <option key={d.job_id} value={d.job_id}>
                   {d.job.title} — {d.employer?.canonical_name ?? d.job.employer_name ?? "Employer"} (
-                  {d.pursuit_classification})
+                  {d.pursuit_classification.replaceAll("_", " ")})
                 </option>
               ))}
             </select>
@@ -249,7 +300,7 @@ export function InterviewWorkspacePanel({
             </label>
             <select
               id="interview-existing-select"
-              className="field__input"
+              className="input"
               value={active?.prep_id ?? ""}
               onChange={(e) => {
                 const targetId = e.target.value;
@@ -280,7 +331,36 @@ export function InterviewWorkspacePanel({
           >
             {busy ? "Working..." : "Prepare / Open Interview Workspace"}
           </button>
+          {!loading && (decisions?.decisions.length ?? 0) === 0 && workspaces.length === 0 && (
+            <>
+              {onNavigateTab && (
+                <>
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    onClick={() => onNavigateTab("discovery")}
+                  >
+                    Go to Discovery
+                  </button>
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    onClick={() => onNavigateTab("priorities")}
+                  >
+                    Go to Action Queue
+                  </button>
+                </>
+              )}
+            </>
+          )}
         </div>
+        {!loading && (decisions?.decisions.length ?? 0) === 0 && workspaces.length === 0 && (
+          <p className="muted status-note">
+            No prioritized opportunities available yet. Register and crawl a job source in{" "}
+            <strong>Discovery</strong>, then synthesize decisions in{" "}
+            <strong>Action Queue</strong> to begin interview preparation.
+          </p>
+        )}
       </section>
 
       {error && (
@@ -320,10 +400,16 @@ export function InterviewWorkspacePanel({
                 <span className="badge badge--warn">
                   Weak Areas: {active.progress.weak_areas_count}
                 </span>
-                <span className="badge badge--neutral">
-                  Mock Turns Answered: {active.progress.total_turns_answered}
-                </span>
-              </div>
+                  <span className="badge badge--neutral">
+                    Mock Turns Answered: {active.progress.total_turns_answered}
+                  </span>
+                  <Link
+                    href={`/applications?jobId=${encodeURIComponent(active.job_id)}`}
+                    className="button button--secondary button--sm"
+                  >
+                    Application Prep &rarr;
+                  </Link>
+                </div>
             </div>
 
             <div className="form-grid">
@@ -448,7 +534,7 @@ export function InterviewWorkspacePanel({
                 </label>
                 <select
                   id="mock-focus-select"
-                  className="field__input"
+                  className="input"
                   value={focusArea}
                   onChange={(e) => setFocusArea(e.target.value as MockFocusArea)}
                 >
@@ -542,7 +628,7 @@ export function InterviewWorkspacePanel({
                       <strong>{activeUnansweredTurn.question_text}</strong>
                     </p>
                     <textarea
-                      className="field__input"
+                      className="input textarea"
                       rows={4}
                       value={mockAnswer}
                       onChange={(e) => setMockAnswer(e.target.value)}
@@ -655,19 +741,34 @@ export function InterviewWorkspacePanel({
               </div>
             </div>
 
+            {aiConsentCheck && !aiConsentCheck.satisfied && (
+              <div className="warning-box status-note" role="status">
+                <p className="warning-box__title">
+                  External AI Permission Required ({aiConsentCheck.reason_code ?? "consent_required"})
+                </p>
+                <p className="muted">
+                  {aiConsentCheck.reason_message ??
+                    "Grant scoped interview preparation consent in Settings before transmitting practice context to Gemini."}
+                </p>
+                <p>
+                  <Link href="/settings#ai-consent">Manage External AI Consent in Settings</Link>
+                </p>
+              </div>
+            )}
+
             {aiPreview && (
-              <div className="card">
+              <div className="subform">
                 <h4>Confirm Outbound Gemini Payload</h4>
                 <p className="muted">
                   Destination: {aiPreview.destination} &middot; Model: {aiPreview.model_id} &middot;
                   Redactions: {aiPreview.redaction_count}
                 </p>
-                <pre>{aiPreview.outbound_text}</pre>
+                <pre className="preview__content">{aiPreview.outbound_text}</pre>
                 <div className="card__actions">
                   <button
                     type="button"
                     className="button"
-                    disabled={busy}
+                    disabled={busy || (aiConsentCheck !== null && !aiConsentCheck.satisfied)}
                     onClick={() => void handleConfirmGenerateAI()}
                   >
                     Grant Single-Use Consent &amp; Generate Practice Questions
@@ -712,7 +813,7 @@ export function InterviewWorkspacePanel({
                         <label className="field__label">Missing Details / Individual Scope Clarification</label>
                         <input
                           type="text"
-                          className="field__input"
+                          className="input"
                           value={clarifications[q.question_id] ?? ""}
                           onChange={(e) =>
                             setClarifications((prev) => ({
@@ -727,7 +828,7 @@ export function InterviewWorkspacePanel({
                         <label className="field__label">Preparation Notes</label>
                         <input
                           type="text"
-                          className="field__input"
+                          className="input"
                           value={questionNotes[q.question_id] ?? ""}
                           onChange={(e) =>
                             setQuestionNotes((prev) => ({
@@ -775,7 +876,7 @@ export function InterviewWorkspacePanel({
                 <label className="field__label">Insight Title</label>
                 <input
                   type="text"
-                  className="field__input"
+                  className="input"
                   value={insightTitle}
                   onChange={(e) => setInsightTitle(e.target.value)}
                   placeholder="e.g. Official Engineering Interview Guide / Public Post"
@@ -785,7 +886,7 @@ export function InterviewWorkspacePanel({
                 <label className="field__label">Source URL (Public HTTP/HTTPS)</label>
                 <input
                   type="url"
-                  className="field__input"
+                  className="input"
                   value={insightUrl}
                   onChange={(e) => setInsightUrl(e.target.value)}
                   placeholder="https://..."
@@ -794,7 +895,7 @@ export function InterviewWorkspacePanel({
               <div className="field">
                 <label className="field__label">Source Type</label>
                 <select
-                  className="field__input"
+                  className="input"
                   value={insightSourceType}
                   onChange={(e) => setInsightSourceType(e.target.value as InsightSourceType)}
                 >
@@ -807,7 +908,7 @@ export function InterviewWorkspacePanel({
                 <label className="field__label">Summary</label>
                 <input
                   type="text"
-                  className="field__input"
+                  className="input"
                   value={insightSummary}
                   onChange={(e) => setInsightSummary(e.target.value)}
                   placeholder="Key focus or process step described..."

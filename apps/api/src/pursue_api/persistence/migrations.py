@@ -867,6 +867,430 @@ MIGRATIONS: tuple[Migration, ...] = (
             ON interview_mock_turns (session_id, owner_id, turn_number ASC);
         """,
     ),
+    Migration(
+        version=9,
+        name="0009_private_object_storage",
+        sql="""
+        CREATE TABLE IF NOT EXISTS document_assets (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            profile_id TEXT REFERENCES candidate_profiles(id) ON DELETE CASCADE,
+            prep_id TEXT REFERENCES application_preparations(id) ON DELETE SET NULL,
+            document_kind TEXT NOT NULL CHECK (
+                document_kind IN (
+                    'resume_source',
+                    'application_export_pdf',
+                    'application_export_docx',
+                    'application_export_markdown'
+                )
+            ),
+            storage_provider TEXT NOT NULL CHECK (
+                storage_provider IN ('local_filesystem', 's3_compatible')
+            ),
+            storage_bucket TEXT NOT NULL,
+            staging_object_key TEXT,
+            encrypted_object_key TEXT,
+            ephemeral_download_key TEXT,
+            ephemeral_download_expires_at TEXT,
+            upload_state TEXT NOT NULL CHECK (
+                upload_state IN (
+                    'pending_upload',
+                    'uploaded',
+                    'verified',
+                    'processing',
+                    'processed',
+                    'failed',
+                    'expired',
+                    'deleted'
+                )
+            ),
+            content_type TEXT NOT NULL,
+            original_filename TEXT NOT NULL,
+            expected_size_bytes INTEGER,
+            expected_sha256 TEXT,
+            actual_size_bytes INTEGER,
+            actual_sha256 TEXT,
+            blob_encryption_key_version INTEGER,
+            extracted_text TEXT,
+            character_count INTEGER,
+            page_count INTEGER,
+            extraction_status TEXT,
+            warnings_json TEXT NOT NULL,
+            extraction_metadata_json TEXT,
+            error_code TEXT,
+            error_message TEXT,
+            upload_intent_expires_at TEXT,
+            verified_at TEXT,
+            processed_at TEXT,
+            deleted_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_document_assets_owner_state
+            ON document_assets (owner_id, upload_state, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_document_assets_owner_profile
+            ON document_assets (owner_id, profile_id, created_at DESC);
+
+        ALTER TABLE application_exports ADD COLUMN document_id TEXT;
+        """,
+    ),
+    Migration(
+        version=10,
+        name="0010_durable_consent",
+        sql="""
+        CREATE TABLE IF NOT EXISTS ai_consent_grants (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            consent_purpose TEXT NOT NULL CHECK (
+                consent_purpose IN (
+                    'resume_profile_extraction',
+                    'application_tailoring',
+                    'interview_preparation'
+                )
+            ),
+            permitted_operation TEXT NOT NULL CHECK (
+                permitted_operation IN (
+                    'extract_resume_suggestions',
+                    'generate_application_drafts',
+                    'generate_interview_practice'
+                )
+            ),
+            provider TEXT NOT NULL CHECK (provider IN ('gemini')),
+            model_tiers_json TEXT NOT NULL,
+            allowed_model_ids_json TEXT NOT NULL,
+            data_categories_json TEXT NOT NULL,
+            include_document_content INTEGER NOT NULL CHECK (include_document_content IN (0, 1)),
+            status TEXT NOT NULL CHECK (
+                status IN ('active', 'revoked', 'expired', 'superseded')
+            ),
+            policy_version TEXT NOT NULL,
+            disclosure_text TEXT NOT NULL,
+            disclosure_sha256 TEXT NOT NULL,
+            grant_note TEXT,
+            revocation_reason TEXT,
+            superseded_by_grant_id TEXT,
+            granted_by_actor_id TEXT,
+            revoked_by_actor_id TEXT,
+            created_at TEXT NOT NULL,
+            effective_at TEXT NOT NULL,
+            expires_at TEXT,
+            revoked_at TEXT,
+            superseded_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_consent_active_grant
+            ON ai_consent_grants (owner_id, provider, consent_purpose)
+            WHERE status = 'active';
+
+        CREATE INDEX IF NOT EXISTS idx_ai_consent_grants_owner_purpose
+            ON ai_consent_grants (owner_id, consent_purpose, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS ai_consent_events (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            grant_id TEXT,
+            consent_purpose TEXT NOT NULL CHECK (
+                consent_purpose IN (
+                    'resume_profile_extraction',
+                    'application_tailoring',
+                    'interview_preparation'
+                )
+            ),
+            permitted_operation TEXT NOT NULL,
+            event_type TEXT NOT NULL CHECK (
+                event_type IN (
+                    'granted',
+                    'revoked',
+                    'superseded',
+                    'expired',
+                    'transmission_authorized',
+                    'transmission_blocked'
+                )
+            ),
+            provider TEXT NOT NULL,
+            model_tier TEXT,
+            model_id TEXT,
+            data_categories_json TEXT NOT NULL,
+            include_document_content INTEGER NOT NULL CHECK (include_document_content IN (0, 1)),
+            decision TEXT NOT NULL CHECK (
+                decision IN ('allowed', 'denied', 'lifecycle_change')
+            ),
+            reason_code TEXT,
+            actor_id TEXT,
+            request_id TEXT,
+            policy_version TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_ai_consent_events_owner_created
+            ON ai_consent_events (owner_id, created_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS ai_preview_tokens (
+            token_sha256 TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            consent_purpose TEXT NOT NULL CHECK (
+                consent_purpose IN (
+                    'resume_profile_extraction',
+                    'application_tailoring',
+                    'interview_preparation'
+                )
+            ),
+            permitted_operation TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model_tier TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            payload_sha256 TEXT NOT NULL,
+            data_categories_json TEXT NOT NULL,
+            include_document_content INTEGER NOT NULL CHECK (include_document_content IN (0, 1)),
+            source_reference TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            consumed_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_ai_preview_tokens_owner_exp
+            ON ai_preview_tokens (owner_id, expires_at);
+        """,
+    ),
+    Migration(
+        version=11,
+        name="0011_durable_workflows",
+        sql="""
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            profile_id TEXT,
+            workflow_kind TEXT NOT NULL CHECK (
+                workflow_kind IN (
+                    'discovery_crawl_pipeline',
+                    'post_discovery_pipeline',
+                    'action_queue_refresh',
+                    'opportunity_refresh',
+                    'scheduled_discovery_tick'
+                )
+            ),
+            idempotency_key TEXT NOT NULL,
+            trigger_type TEXT NOT NULL CHECK (
+                trigger_type IN ('manual', 'scheduled', 'cron', 'system_recovery')
+            ),
+            status TEXT NOT NULL CHECK (
+                status IN (
+                    'pending',
+                    'running',
+                    'retrying',
+                    'completed',
+                    'failed',
+                    'dead_lettered',
+                    'cancelled'
+                )
+            ),
+            current_step TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1 AND max_attempts <= 20),
+            next_retry_at TEXT,
+            lease_owner TEXT,
+            lease_token TEXT,
+            lease_expires_at TEXT,
+            heartbeat_at TEXT,
+            last_error_category TEXT,
+            last_error_message TEXT,
+            input_refs_json TEXT NOT NULL DEFAULT '{}',
+            result_summary_json TEXT NOT NULL DEFAULT '{}',
+            cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_runs_active_or_done_idempotency
+            ON workflow_runs (owner_id, idempotency_key)
+            WHERE status IN ('pending', 'running', 'retrying', 'completed');
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_owner_created
+            ON workflow_runs (owner_id, created_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS workflow_steps (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            workflow_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+            step_name TEXT NOT NULL CHECK (
+                step_name IN (
+                    'discovery_crawl',
+                    'job_observation',
+                    'employer_resolution_research',
+                    'vacancy_verification',
+                    'relevance_evaluation',
+                    'opportunity_decisions',
+                    'action_queue_refresh'
+                )
+            ),
+            step_order INTEGER NOT NULL CHECK (step_order >= 1),
+            status TEXT NOT NULL CHECK (
+                status IN ('pending', 'running', 'completed', 'skipped', 'failed', 'cancelled')
+            ),
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            lease_token TEXT,
+            lease_expires_at TEXT,
+            last_error_category TEXT,
+            last_error_message TEXT,
+            output_summary_json TEXT NOT NULL DEFAULT '{}',
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            UNIQUE (workflow_id, step_name)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_workflow_order
+            ON workflow_steps (owner_id, workflow_id, step_order ASC);
+        """,
+    ),
+    Migration(
+        version=12,
+        name="0012_security_ops_hardening",
+        sql="""
+        PRAGMA foreign_keys = OFF;
+
+        CREATE TABLE IF NOT EXISTS workflow_runs_v12 (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            profile_id TEXT,
+            workflow_kind TEXT NOT NULL CHECK (
+                workflow_kind IN (
+                    'discovery_crawl_pipeline',
+                    'post_discovery_pipeline',
+                    'action_queue_refresh',
+                    'opportunity_refresh',
+                    'scheduled_discovery_tick',
+                    'account_deletion',
+                    'maintenance_cleanup'
+                )
+            ),
+            idempotency_key TEXT NOT NULL,
+            trigger_type TEXT NOT NULL CHECK (
+                trigger_type IN ('manual', 'scheduled', 'cron', 'system_recovery')
+            ),
+            status TEXT NOT NULL CHECK (
+                status IN (
+                    'pending',
+                    'running',
+                    'retrying',
+                    'completed',
+                    'failed',
+                    'dead_lettered',
+                    'cancelled'
+                )
+            ),
+            current_step TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1 AND max_attempts <= 20),
+            next_retry_at TEXT,
+            lease_owner TEXT,
+            lease_token TEXT,
+            lease_expires_at TEXT,
+            heartbeat_at TEXT,
+            last_error_category TEXT,
+            last_error_message TEXT,
+            input_refs_json TEXT NOT NULL DEFAULT '{}',
+            result_summary_json TEXT NOT NULL DEFAULT '{}',
+            cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO workflow_runs_v12 SELECT * FROM workflow_runs;
+        DROP TABLE workflow_runs;
+        ALTER TABLE workflow_runs_v12 RENAME TO workflow_runs;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_runs_active_or_done_idempotency
+            ON workflow_runs (owner_id, idempotency_key)
+            WHERE status IN ('pending', 'running', 'retrying', 'completed');
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_owner_created
+            ON workflow_runs (owner_id, created_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS workflow_steps_v12 (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            workflow_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+            step_name TEXT NOT NULL CHECK (
+                step_name IN (
+                    'discovery_crawl',
+                    'job_observation',
+                    'employer_resolution_research',
+                    'vacancy_verification',
+                    'relevance_evaluation',
+                    'opportunity_decisions',
+                    'action_queue_refresh',
+                    'revoke_sessions',
+                    'revoke_keys',
+                    'delete_storage_objects',
+                    'purge_tenant_records',
+                    'cleanup_expired_sessions',
+                    'cleanup_preview_tokens',
+                    'cleanup_abandoned_uploads',
+                    'cleanup_ephemeral_objects',
+                    'cleanup_deletion_retries'
+                )
+            ),
+            step_order INTEGER NOT NULL CHECK (step_order >= 1),
+            status TEXT NOT NULL CHECK (
+                status IN ('pending', 'running', 'completed', 'skipped', 'failed', 'cancelled')
+            ),
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            lease_token TEXT,
+            lease_expires_at TEXT,
+            last_error_category TEXT,
+            last_error_message TEXT,
+            output_summary_json TEXT NOT NULL DEFAULT '{}',
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            UNIQUE (workflow_id, step_name)
+        );
+
+        INSERT INTO workflow_steps_v12 SELECT * FROM workflow_steps;
+        DROP TABLE workflow_steps;
+        ALTER TABLE workflow_steps_v12 RENAME TO workflow_steps;
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_workflow_order
+            ON workflow_steps (owner_id, workflow_id, step_order ASC);
+
+        CREATE TABLE IF NOT EXISTS account_deletion_jobs (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT,
+            owner_id_sha256 TEXT NOT NULL UNIQUE,
+            workflow_id TEXT,
+            status TEXT NOT NULL CHECK (
+                status IN (
+                    'pending',
+                    'revoking_keys',
+                    'deleting_objects',
+                    'purging_records',
+                    'completed',
+                    'partial_failure',
+                    'failed'
+                )
+            ),
+            pending_object_keys_json TEXT NOT NULL DEFAULT '[]',
+            keys_revoked_count INTEGER NOT NULL DEFAULT 0 CHECK (keys_revoked_count >= 0),
+            objects_deleted_count INTEGER NOT NULL DEFAULT 0 CHECK (objects_deleted_count >= 0),
+            records_purged INTEGER NOT NULL DEFAULT 0 CHECK (records_purged IN (0, 1)),
+            last_error_category TEXT,
+            last_error_message TEXT,
+            requested_at TEXT NOT NULL,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        PRAGMA foreign_keys = ON;
+        """,
+    ),
 )
 
 

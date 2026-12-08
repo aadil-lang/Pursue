@@ -1,9 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type {
   ApplicationPrepWorkspaceResponse,
   ApplicationQuestionType,
+  ConsentCheckResponse,
+  ConsentDataCategory,
   DecisionListResponse,
   ExportFormat,
   ResumeExtractionResponse,
@@ -14,13 +17,16 @@ import {
   answerApplicationQuestion,
   ApiClientError,
   approveApplicationPackage,
+  checkConsentReadiness,
   confirmExternalSubmission,
   createApplicationWorkspace,
+  downloadExportedPackageBinary,
   exportApplicationPackage,
   generateApplicationAI,
   generateCoverLetter,
   generateTailoredResume,
   getApplicationWorkspace,
+  getExportDownloadUrl,
   listApplicationWorkspaces,
   listPrioritizedDecisions,
   previewApplicationAI,
@@ -33,6 +39,10 @@ interface ApplicationWorkspacePanelProps {
   profileId: string;
   refreshToken: number;
   latestExtraction: ResumeExtractionResponse | null;
+  isHostedMode?: boolean;
+  initialJobId?: string;
+  initialPrepId?: string;
+  onNavigateTab?: (tab: "discovery" | "priorities") => void;
 }
 
 const QUESTION_TYPES: { value: ApplicationQuestionType; label: string }[] = [
@@ -50,6 +60,10 @@ export function ApplicationWorkspacePanel({
   profileId,
   refreshToken,
   latestExtraction,
+  isHostedMode = false,
+  initialJobId,
+  initialPrepId,
+  onNavigateTab,
 }: ApplicationWorkspacePanelProps) {
   const [workspaces, setWorkspaces] = useState<ApplicationPrepWorkspaceResponse[]>([]);
   const [decisions, setDecisions] = useState<DecisionListResponse | null>(null);
@@ -65,6 +79,31 @@ export function ApplicationWorkspacePanel({
 
   const [aiPreview, setAiPreview] = useState<SuggestionPreviewResponse | null>(null);
   const [includeOrigResumeAI, setIncludeOrigResumeAI] = useState(false);
+  const [aiConsentCheck, setAiConsentCheck] = useState<ConsentCheckResponse | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    const cats: ConsentDataCategory[] = [
+      "experience_and_project_summaries",
+      "job_posting_context",
+      "employer_public_summary",
+      ...(includeOrigResumeAI ? (["sanitized_resume_text"] as const) : []),
+    ];
+    void checkConsentReadiness(
+      {
+        consent_purpose: "application_tailoring",
+        provider: "gemini",
+        model_tier: "primary",
+        required_categories: cats,
+        include_document_content: includeOrigResumeAI,
+      },
+      controller.signal,
+    )
+      .then(setAiConsentCheck)
+      .catch(() => setAiConsentCheck(null));
+    return () => controller.abort();
+  }, [active?.prep_id, includeOrigResumeAI]);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -94,11 +133,29 @@ export function ApplicationWorkspacePanel({
         setWorkspaces(wsRes.applications);
         setDecisions(decRes);
         if (decRes && decRes.decisions.length > 0) {
-          setSelectedJobId((prev) => prev || decRes.decisions[0].job_id);
+          setSelectedJobId(
+            (prev) => initialJobId || prev || decRes.decisions[0].job_id,
+          );
+        } else if (initialJobId) {
+          setSelectedJobId((prev) => prev || initialJobId);
         }
         if (wsRes.applications.length > 0) {
           setActive((prev) => {
+            if (initialPrepId) {
+              const target = wsRes.applications.find((w) => w.prep_id === initialPrepId);
+              if (target) {
+                syncActive(target);
+                return target;
+              }
+            }
             if (!prev) {
+              if (initialJobId) {
+                const byJob = wsRes.applications.find((w) => w.job_id === initialJobId);
+                if (byJob) {
+                  syncActive(byJob);
+                  return byJob;
+                }
+              }
               syncActive(wsRes.applications[0]);
               return wsRes.applications[0];
             }
@@ -121,7 +178,7 @@ export function ApplicationWorkspacePanel({
         setLoading(false);
       }
     },
-    [profileId, syncActive],
+    [initialJobId, initialPrepId, profileId, syncActive],
   );
 
   useEffect(() => {
@@ -368,6 +425,51 @@ export function ApplicationWorkspacePanel({
     }
   }
 
+  async function handleDownloadStoredExport(
+    exportId: string,
+    filename: string,
+    hasDocumentId: boolean,
+  ) {
+    if (!active) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (isHostedMode && hasDocumentId) {
+        const dl = await getExportDownloadUrl(profileId, active.prep_id, exportId);
+        const a = document.createElement("a");
+        a.href = dl.download_url;
+        a.download = dl.filename;
+        a.rel = "noopener noreferrer";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setBanner(
+          `Prepared short-lived encrypted download (${dl.expires_in_seconds}s) for ${dl.filename}.`,
+        );
+        return;
+      }
+
+      const blob = await downloadExportedPackageBinary(profileId, active.prep_id, exportId);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setBanner(`Downloaded ${filename}.`);
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError
+          ? `${err.message} (${err.code})`
+          : "Download failed or download link expired.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleConfirmSubmitted() {
     if (!active) return;
     setBusy(true);
@@ -401,11 +503,14 @@ export function ApplicationWorkspacePanel({
               Application Intelligence &amp; Preparation Workspace
             </h2>
             <p className="card__subtitle">
-              Prepare truthful, evidence-backed application materials locally without inventing
-              metrics or overwriting your original resume. Candidate approval is mandatory before
-              exporting final materials.
+              Prepare truthful, evidence-backed application materials without inventing metrics or
+              overwriting your original resume. Candidate approval is mandatory before exporting
+              final materials.
             </p>
           </div>
+          <span className="badge badge--ok">
+            {isHostedMode ? "PostgreSQL + KMS Protected" : "Local-First & SQLCipher Protected"}
+          </span>
         </div>
 
         {error && (
@@ -455,7 +560,33 @@ export function ApplicationWorkspacePanel({
           >
             Start New Preparation Version
           </button>
+          {!loading && (decisions?.decisions.length ?? 0) === 0 && workspaces.length === 0 && onNavigateTab && (
+            <>
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => onNavigateTab("discovery")}
+              >
+                Go to Discovery
+              </button>
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => onNavigateTab("priorities")}
+              >
+                Go to Action Queue
+              </button>
+            </>
+          )}
         </div>
+
+        {!loading && (decisions?.decisions.length ?? 0) === 0 && workspaces.length === 0 && (
+          <p className="muted status-note">
+            No prioritized opportunities available yet. Register and crawl a job source in{" "}
+            <strong>Discovery</strong>, then synthesize decisions in{" "}
+            <strong>Action Queue</strong> to prepare an application package.
+          </p>
+        )}
 
         {!loading && workspaces.length > 0 && (
           <div className="tabs" aria-label="Saved application workspaces">
@@ -544,6 +675,12 @@ export function ApplicationWorkspacePanel({
               >
                 Confirm Submitted Externally
               </button>
+              <Link
+                href={`/interviews?jobId=${encodeURIComponent(active.job_id)}`}
+                className="button button--secondary"
+              >
+                Prepare Interview &rarr;
+              </Link>
             </div>
           </section>
 
@@ -792,6 +929,20 @@ export function ApplicationWorkspacePanel({
                 Preview Scrubbed Outbound Payload
               </button>
             </div>
+            {aiConsentCheck && !aiConsentCheck.satisfied && (
+              <div className="warning-box status-note" role="status">
+                <p className="warning-box__title">
+                  External AI Permission Required ({aiConsentCheck.reason_code ?? "consent_required"})
+                </p>
+                <p className="muted">
+                  {aiConsentCheck.reason_message ??
+                    "Grant scoped application tailoring consent in Settings before transmitting materials to Gemini."}
+                </p>
+                <p>
+                  <Link href="/settings#ai-consent">Manage External AI Consent in Settings</Link>
+                </p>
+              </div>
+            )}
             {aiPreview && (
               <div className="subform">
                 <p className="muted">
@@ -803,7 +954,7 @@ export function ApplicationWorkspacePanel({
                   <button
                     type="button"
                     className="button"
-                    disabled={busy}
+                    disabled={busy || (aiConsentCheck !== null && !aiConsentCheck.satisfied)}
                     onClick={() => void handleGenerateConsentedAI()}
                   >
                     Confirm &amp; Generate Gemini Draft
@@ -818,8 +969,28 @@ export function ApplicationWorkspacePanel({
               <h3 className="card__title">Export History</h3>
               {active.exports.map((exp) => (
                 <div key={exp.export_id} className="evidence-card">
-                  <strong>{exp.filename}</strong> ({exp.export_format.toUpperCase()} ·{" "}
-                  {exp.byte_size} bytes · {new Date(exp.exported_at).toLocaleString()})
+                  <div className="evidence-card__top">
+                    <div>
+                      <strong>{exp.filename}</strong> ({exp.export_format.toUpperCase()} ·{" "}
+                      {exp.byte_size} bytes · {new Date(exp.exported_at).toLocaleString()})
+                    </div>
+                    {exp.document_id && (
+                      <button
+                        type="button"
+                        className="button button--secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          void handleDownloadStoredExport(
+                            exp.export_id,
+                            exp.filename,
+                            Boolean(exp.document_id),
+                          )
+                        }
+                      >
+                        {isHostedMode ? "Download (Private Link)" : "Download"}
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </section>

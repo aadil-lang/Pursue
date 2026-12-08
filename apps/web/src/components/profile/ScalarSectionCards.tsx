@@ -30,6 +30,7 @@ interface ScalarSectionsProps {
     patch: CandidateProfilePatch,
     changeReason: string,
   ) => Promise<void>;
+  isHostedMode?: boolean;
 }
 
 function nullableBooleanToSelect(val: boolean | null): string {
@@ -357,6 +358,7 @@ export function CompensationSectionCard({
   traceability,
   savingSection,
   onSavePatch,
+  isHostedMode = false,
 }: ScalarSectionsProps) {
   const comp = profile.compensation;
   const [currency, setCurrency] = useState(comp.currency ?? "");
@@ -418,7 +420,9 @@ export function CompensationSectionCard({
         <div>
           <h3 className="card__title">10. Compensation Expectations</h3>
           <p className="card__subtitle">
-            Stored strictly in your encrypted local SQLCipher database; never logged.
+            {isHostedMode
+              ? "Stored in encrypted PostgreSQL storage protected by per-candidate envelope encryption; never logged."
+              : "Stored strictly in your encrypted local SQLCipher database; never logged."}
           </p>
         </div>
         <ProvenanceBadge status={status} />

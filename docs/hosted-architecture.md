@@ -89,34 +89,38 @@ Data is partitioned strictly into **two trust zones** inside PostgreSQL (integra
 ### Zone A: Shared Public Intelligence Catalog (Zero Candidate PII)
 - Tables: `public_discovery_sources`, `public_crawl_runs`, `public_jobs`, `public_job_observations`, `public_employers`, `public_employer_aliases`, `public_employer_evidence`, `public_employer_snapshots`, `public_vacancy_verifications`, `public_job_duplicate_relations`, `public_employer_research_runs`.
 - Uniqueness key for shared ATS boards: `(adapter_type, board_identifier)` so multiple candidates watching the same public board share one crawl cadence without duplicating network traffic.
-- Accessible read-only by tenant evaluation workflows; writable **only** by the Public Discovery Crawler worker role (`pursue_public_crawler`) which holds **zero IAM permissions** on Cloud KMS or tenant tables.
+- Accessible read-only (`SELECT`) to `pursue_app`; shared public catalog writes flow either through the Public Discovery Crawler role or narrow `SECURITY DEFINER` catalog functions (`pub_*` in Alembic `0005_encrypted_repos`) that forbid candidate PII and deny raw table DML to `pursue_app`.
+- Candidate source watches live in Zone B `tenant_source_subscriptions` under `FORCE ROW LEVEL SECURITY` (`PostgresDiscoveryRepository`), allowing candidates to subscribe, customize poll/enabled state, and delete subscriptions independently without duplicating `public_jobs` or exposing tenant identity.
 
 ### Zone B: Private Candidate Intelligence (Tenant-Scoped + RLS + Envelope Encrypted)
-- Tables: `tenants`, `users`, `tenant_encryption_keys`, `tenant_source_subscriptions`, `candidate_profiles`, `profile_versions`, `evidence_records`, `attribute_evidence_links`, `opportunity_strategies`, `opportunity_strategy_versions`, `job_evaluations`, `opportunity_feedback`, `opportunity_decisions`, `opportunity_decision_history`, `decision_feedback`, `application_preparations`, `application_resume_versions`, `application_cover_letter_versions`, `application_question_responses`, `application_exports`, `interview_preparations`, `interview_insights`, `interview_questions`, `interview_mock_sessions`, `interview_mock_turns`, `ai_consent_grants`, `document_assets`, `security_audit_events`, `notification_preferences`, `notification_deliveries`.
-- **PostgreSQL RLS Policy Pattern**:
+- Tables: `tenants`, `users`, `user_external_identities`, `tenant_memberships`, `oidc_auth_states`, `auth_sessions`, `auth_audit_events`, `tenant_encryption_keys`, `tenant_source_subscriptions`, `candidate_profiles`, `profile_versions`, `evidence_records`, `attribute_evidence_links`, `opportunity_strategies`, `opportunity_strategy_versions`, `job_evaluations`, `opportunity_feedback`, `opportunity_decisions`, `opportunity_decision_history`, `decision_feedback`, `application_preparations`, `application_resume_versions`, `application_cover_letter_versions`, `application_question_responses`, `application_exports`, `interview_preparations`, `interview_insights`, `interview_questions`, `interview_mock_sessions`, `interview_mock_turns` (with `ai_consent_grants`, `document_assets`, and `notification_*` scheduled for `P2-05`–`P2-08`).
+- Alembic `0005_encrypted_repos` enforces `CHECK` constraints prohibiting non-null plaintext transition columns (`profile_json`, `claim`, `value_json`, `result_json`, `note`, `rendered_text`, `letter_text`, `answer_text`, `evaluation_json`, `plan_json`, `topics_json`, `filename`) and requiring non-null `encrypted_payload` + `encryption_key_version` on all migrated Zone B candidate tables.
+- **PostgreSQL RLS Policy Pattern (Implemented in Alembic `0002_tenant_intel_rls`)**:
   ```sql
   ALTER TABLE candidate_profiles ENABLE ROW LEVEL SECURITY;
   ALTER TABLE candidate_profiles FORCE ROW LEVEL SECURITY;
-  CREATE POLICY tenant_isolation_policy ON candidate_profiles
-    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
-    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+  CREATE POLICY tenant_isolation_candidate_profiles ON candidate_profiles
+    FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
   ```
-- Every API request and tenant worker executes inside a transaction setting `SET LOCAL app.current_tenant_id = :tenant_id`. Application role `pursue_app_user` never has `BYPASSRLS`.
+- Every tenant-scoped transaction enters `PostgresStorageBoundary.tenant_transaction(TrustedTenantPrincipal)` (`psycopg_pool.ConnectionPool` with `prepare_threshold=None`), runs `SELECT set_config('app.current_tenant_id', %s, true)` (`SET LOCAL`), and resets `app.current_tenant_id` on pool return (`_reset_connection`).
+- Composite foreign keys `FOREIGN KEY (tenant_id, <fk>) REFERENCES <parent>(tenant_id, id)` prevent cross-tenant relational references at the constraint layer, and runtime role `pursue_app` (`NOSUPERUSER NOBYPASSRLS`) holds zero table ownership and `SELECT`-only access on Zone A `public_*` tables.
 
 ---
 
-## 4. Per-Candidate Envelope Encryption & KMS Responsibilities
+## 4. Per-Candidate Envelope Encryption & KMS Responsibilities *(Implemented in P2-02)*
 
-1. **Key Hierarchy**:
-   - **Root KEK**: Hardware-backed symmetric key in **Cloud KMS** (AWS KMS or GCP KMS) with automatic annual rotation enabled.
-   - **Per-Tenant DEK**: Unique 256-bit AES key generated via `KMS.GenerateDataKey` at tenant provisioning, stored wrapped (`wrapped_dek_ciphertext`, `key_version`, `kms_key_arn`) in `tenant_encryption_keys`.
-2. **Application Encryption (`AES-256-GCM`)**:
-   - Sensitive text/JSON payloads (`profile_json`, `evidence_records.claim/value/excerpt`, `original_resume_text`, `tailored_text`, `cover_letter_text`, `answer_text`, `interview_mock_turns`, `extracted_text`) are encrypted/decrypted in Python (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`) with AAD `f"{tenant_id}:{table}:{row_id}:{key_version}"`.
+1. **Key Hierarchy & KMS Adapters (`integrations/kms/`)**:
+   - **Root KEK**: Managed symmetric key in **AWS KMS** (`AWSKMSProvider` requiring `kms:Encrypt` / `kms:Decrypt` only) or **Google Cloud KMS** (`GCPCloudKMSProvider` REST v1 `:encrypt` / `:decrypt` via `google-auth`), or `LocalKMSEmulator` strictly restricted to `env != "production"`.
+   - **Per-Tenant DEK (`tenant_encryption_keys`, Alembic `0003_tenant_envelope_keys`)**: Independently generated 256-bit random DEK (`os.urandom(32)`) wrapped by Cloud KMS with `EncryptionContext = {"purpose": "candidate_dek", "tenant_id": ..., "dek_id": ..., "key_version": ...}`, stored strictly as `wrapped_dek BYTEA` under `FORCE ROW LEVEL SECURITY` (`pursue_app` holds zero KMS admin permissions).
+2. **Application Encryption (`persistence/encryption.py`)**:
+   - `EnvelopeEncryptionService` encrypts candidate payloads locally before PostgreSQL persistence using **`AES-256-GCM`** with a random 96-bit CSPRNG nonce (`os.urandom(12)`) and deterministic canonical `PayloadAAD` (`tenant_id`, `table`, `record_id`, `purpose`, `kv`, `v`), serialized into self-describing envelopes (`v=1`, `alg="AES-256-GCM"`, `dek_id`, `kv`, `kms_kv`, `iv`, `ct`).
    - Indexed sorting/filtering metadata (`status`, `category`, `pursuit_classification`, `priority_score`, timestamps) remain SQL-queryable columns protected by RLS + Postgres volume encryption at rest.
-3. **KMS & Plaintext Decryption Boundary**:
-   - KMS `Decrypt` calls include `EncryptionContext={"tenant_id": str(tenant_id)}`.
-   - Plaintext DEKs reside briefly in worker/API process RAM (bounded short-TTL LRU cache, wiped on key rotation/revocation).
-   - **Honest Security Statement**: Because server-side relevance scoring, resume claim validation, PDF/DOCX rendering, and PII scrubbing operate on plaintext inside Vercel Python Functions, **backend compute temporarily sees plaintext during authorized operations**. PURSUE does **not** claim client-only zero-knowledge encryption against compromised host compute; defense relies on KMS IAM isolation, `EncryptionContext` binding, Postgres RLS, zero sensitive logging, and crypto-shredding deletion.
+3. **Lifecycle, Caching & Threat Model**:
+   - **Bounded RAM Cache (`DEKCache`)**: Holds unwrapped DEKs in zeroizable `bytearray` entries with configurable TTL (`PURSUE_DEK_CACHE_TTL_SECONDS`, default `300s`). `TenantKeyManager` always verifies PostgreSQL `tenant_encryption_keys.status != 'revoked'` before reading cache so cross-instance revocations take effect immediately.
+   - **Fail-Closed Guarantees**: Missing, corrupted, or revoked DEKs **never** trigger silent key regeneration or plaintext fallback. Rotation (`rotate_tenant_key`) marks prior DEKs `retired_decrypt_only` until payloads are re-encrypted (`reencrypt_bytes`). Revocation (`revoke_tenant_keys(destroy_wrapped_material=True)`) wipes `wrapped_dek = NULL` for irreversible crypto-shredding.
+   - **Threats Mitigated vs. Residual Exposure**: Defends against DB dump/snapshot disclosure, cross-tenant/cross-record ciphertext swapping (via `PayloadAAD`), and unauthorized post-revocation reads. Because server-side relevance scoring, claim validation, PDF/DOCX rendering, and PII scrubbing operate in Vercel Python Functions, **authorized compute temporarily holds unwrapped DEKs and plaintext in process RAM**; defense relies on KMS IAM least privilege, Postgres RLS, log redaction (`SensitiveDataFilter`), and crypto-shredding. Live AWS/GCP cloud KMS IAM verification remains gated until staging KMS resources are provisioned.
 
 ---
 
@@ -147,8 +151,9 @@ Data is partitioned strictly into **two trust zones** inside PostgreSQL (integra
 
 ## 7. Authentication, Tenant Context, Consent, Retention & Deletion
 
-- **Authentication**: Managed OIDC / Auth provider (e.g., Clerk, Auth0, WorkOS, or BetterAuth hosted in Next.js) verified server-side on every request -> sets `HttpOnly; Secure; SameSite=Lax` cookies.
-- **Trusted Tenant Context**: FastAPI dependency `get_current_principal()` resolves verified `(user_id, tenant_id)` from server session/JWT and rejects any reliance on `X-Owner-ID` (header ignored/stripped).
+- **Authentication (`P2-03`)**: Provider-neutral OIDC Authorization Code + PKCE (`S256`) flow implemented in `integrations/auth/oidc.py`, validating `iss`, `aud`, asymmetric JWK signature, `exp`, `iat`, single-use encrypted `state`/`nonce`, and `email_verified` claims server-side (`OIDCTokenVerifier`) without exposing provider tokens (`id_token`, `access_token`, `refresh_token`, `client_secret`) to browser JavaScript. Concrete commercial IdP selection (Decision `D2` in [phase2-risk-register.md](file:///c:/Projects/Pursue/docs/phase2-risk-register.md)) remains open until live staging/production OIDC credentials are configured.
+- **Server-Managed Cookie Sessions & CSRF**: `persistence/auth_repository.py` + migration `0004_hosted_auth_and_sessions` persist hashed opaque session tokens (`auth_sessions`) and CSRF hashes in PostgreSQL with idle/absolute timeouts, session rotation, cross-instance revocation/logout, `HttpOnly; SameSite=Lax; Path=/` cookies (`Secure` + `__Host-pursue_session` in HTTPS/production), Origin + Fetch Metadata enforcement, and in-memory `X-CSRF-Token` validation on state-changing requests.
+- **Trusted Tenant Context**: FastAPI dependency `get_current_principal()` resolves verified `TrustedTenantPrincipal` strictly from active PostgreSQL sessions joined to verified active `tenant_memberships`, completely ignoring `X-Owner-ID` in `hosted_postgres` mode and requiring verified membership on `POST /api/v1/auth/switch-tenant`.
 - **Persistent Consent**: `ai_consent_grants` table stores `(grant_id, tenant_id, user_id, purpose, consent_token_sha256, payload_sha256, expires_at, consumed_at)` atomically (`UPDATE ... WHERE consumed_at IS NULL RETURNING *`) so single-use Task 6 consent works across horizontally scaled serverless workers.
 - **Retention & Deletion (`Right to Erasure`)**:
   - Candidates can trigger `POST /api/v1/account/export` (bundles decrypted profile, evidence, decisions, application drafts, interview history) and `DELETE /api/v1/account` (revokes sessions, deletes S3/Blob artifacts, runs Postgres cascade deletion, **destroys tenant `wrapped_dek`**, and appends an immutable `security_audit_events` record).

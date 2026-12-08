@@ -257,6 +257,73 @@ class CrawlInProgressError(PursueError):
         )
 
 
+class MissingTenantContextError(PersistenceError):
+    """Raised when a tenant-scoped database operation lacks a trusted tenant context."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="missing_tenant_context")
+
+
+class InvalidTenantPrincipalError(PursueError):
+    """Raised when an internal tenant principal is missing, malformed, or untrusted."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            code="invalid_tenant_principal",
+            message=message,
+            status_code=401,
+        )
+
+
+class KMSUnavailableError(PersistenceError):
+    """Raised when the managed Cloud KMS service is unreachable or unavailable."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="kms_unavailable")
+
+
+class KMSDecryptionError(PersistenceError):
+    """Raised when Cloud KMS fails to unwrap an encrypted DEK."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="kms_decryption_error")
+
+
+class EncryptionKeyMissingError(PersistenceError):
+    """Raised when a tenant has no active or requested DEK (never silently regenerated)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="encryption_key_missing")
+
+
+class EncryptionKeyAlreadyExistsError(PersistenceError):
+    """Raised when initial key provisioning is attempted for a tenant that already has keys."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="encryption_key_already_exists")
+
+
+class EncryptionKeyRevokedError(PersistenceError):
+    """Raised when attempting to use a revoked or crypto-shredded DEK."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="encryption_key_revoked")
+
+
+class EncryptionKeyCorruptedError(PersistenceError):
+    """Raised when a stored wrapped DEK is missing material or fails integrity checks."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="encryption_key_corrupted")
+
+
+class PayloadDecryptionError(PersistenceError):
+    """Raised when AES-256-GCM payload decryption, tag verification, or AAD binding fails."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="payload_decryption_error")
+
+
 class SourceFetchError(PursueError):
     """Raised when fetching or parsing a discovery source fails."""
 
@@ -271,4 +338,98 @@ class SourceFetchError(PursueError):
             code=code,
             message=message,
             status_code=status_code,
+        )
+
+
+class HostedAuthenticationError(PursueError):
+    """Raised when hosted session or OIDC authentication fails closed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "authentication_required",
+        status_code: int = 401,
+    ) -> None:
+        super().__init__(
+            code=code,
+            message=message,
+            status_code=status_code,
+        )
+
+
+class OIDCAuthenticationError(HostedAuthenticationError):
+    """Raised when OIDC login/callback validation, state, PKCE, or token checks fail."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "oidc_authentication_failed",
+        status_code: int = 401,
+    ) -> None:
+        super().__init__(message, code=code, status_code=status_code)
+
+
+class CSRFValidationError(PursueError):
+    """Raised when a state-changing hosted request lacks a valid CSRF token."""
+
+    def __init__(self, message: str = "Valid CSRF token is required.") -> None:
+        super().__init__(
+            code="csrf_validation_failed",
+            message=message,
+            status_code=403,
+        )
+
+
+class TenantMembershipError(PursueError):
+    """Raised when the authenticated user lacks an active authorized tenant membership."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "tenant_membership_forbidden",
+        status_code: int = 403,
+    ) -> None:
+        super().__init__(
+            code=code,
+            message=message,
+            status_code=status_code,
+        )
+
+
+class ObjectStorageUnavailableError(PersistenceError):
+    """Raised when private hosted object storage is unconfigured or unreachable."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "object_storage_unavailable",
+    ) -> None:
+        super().__init__(message, code=code)
+
+
+class ObjectNotFoundError(PursueError):
+    """Raised when an expected object is missing in private storage."""
+
+    def __init__(self, message: str = "Stored object was not found in private storage.") -> None:
+        super().__init__(
+            code="object_not_found",
+            message=message,
+            status_code=404,
+        )
+
+
+class UploadIntentExpiredError(PursueError):
+    """Raised when an upload intent has expired before completion."""
+
+    def __init__(
+        self, message: str = "Upload link has expired. Start a fresh upload and try again."
+    ) -> None:
+        super().__init__(
+            code="upload_intent_expired",
+            message=message,
+            status_code=410,
         )

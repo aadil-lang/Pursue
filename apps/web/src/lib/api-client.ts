@@ -1,4 +1,5 @@
 import type {
+  AIConsentGrantResponse,
   ApplicationPrepListResponse,
   ApplicationPrepWorkspaceResponse,
   ApplicationQuestionType,
@@ -6,9 +7,19 @@ import type {
   BatchEvaluationResponse,
   CandidateProfileListResponse,
   CandidateProfileResponse,
+  CompleteDocumentUploadResponse,
+  ConsentCheckResponse,
+  ConsentDataCategory,
+  ConsentEventListResponse,
+  ConsentGrantListResponse,
+  ConsentGrantStatus,
+  ConsentPolicyCatalogResponse,
+  ConsentPurpose,
   CrawlRunListResponse,
   CrawlRunResponse,
   CreateCandidateProfileRequest,
+  GeminiModelTier,
+  GrantConsentResponse,
   DecisionBatchResponse,
   DecisionDetailResponse,
   DecisionFeedbackMutationResponse,
@@ -18,7 +29,18 @@ import type {
   DeleteGeminiCredentialResponse,
   DiscoveredJobListResponse,
   DiscoverySourceListResponse,
+  DocumentAssetResponse,
+  DocumentDownloadUrlResponse,
+  DocumentKind,
+  DocumentListResponse,
+  AccountDeletionStatusResponse,
+  DocumentStorageCapabilitiesResponse,
+  DocumentUploadIntentResponse,
   EmployerAliasResponse,
+  WorkflowKind,
+  WorkflowListResponse,
+  WorkflowRunResponse,
+  WorkflowStatus,
   EmployerDetailResponse,
   EmployerListResponse,
   ErrorResponse,
@@ -35,6 +57,8 @@ import type {
   GeminiStatusResponse,
   GeminiVerifyResponse,
   HealthResponse,
+  HostedLogoutResponse,
+  HostedSessionStatusResponse,
   InsightSourceType,
   InterviewPrepListResponse,
   InterviewPrepWorkspaceResponse,
@@ -47,6 +71,7 @@ import type {
   OpportunityDecisionSummary,
   OpportunityListResponse,
   OpportunityStrategyResponse,
+  PresignedUploadInstruction,
   ProfileVersionHistoryResponse,
   PursuitClassification,
   RecommendedAction,
@@ -70,6 +95,22 @@ const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
 export const AUTH_REQUIRED_EVENT = "pursue:auth-required";
 
 let inMemorySessionToken: string | null = null;
+let inMemoryCsrfToken: string | null = null;
+let hostedCookieAuthEnabled: boolean | null = null;
+
+export function setHostedCookieAuth(enabled: boolean | null): void {
+  hostedCookieAuthEnabled = enabled;
+}
+
+export function getRequestCredentials(forceHosted = false): RequestCredentials {
+  if (forceHosted || hostedCookieAuthEnabled === true) {
+    return "include";
+  }
+  if (hostedCookieAuthEnabled === false) {
+    return "omit";
+  }
+  return "same-origin";
+}
 
 export function setLocalApiToken(token: string | null): void {
   const cleaned = token?.trim() ?? "";
@@ -84,10 +125,40 @@ export function hasLocalApiToken(): boolean {
   return inMemorySessionToken !== null;
 }
 
-function buildAuthHeaders(): Record<string, string> {
-  return inMemorySessionToken
-    ? { Authorization: `Bearer ${inMemorySessionToken}` }
-    : {};
+export function setHostedCsrfToken(token: string | null): void {
+  const cleaned = token?.trim() ?? "";
+  inMemoryCsrfToken = cleaned ? cleaned : null;
+}
+
+export function clearHostedCsrfToken(): void {
+  inMemoryCsrfToken = null;
+}
+
+export function getHostedCsrfToken(): string | null {
+  return inMemoryCsrfToken;
+}
+
+function isStateChangingMethod(method?: string): boolean {
+  const upper = (method ?? "GET").toUpperCase();
+  return upper === "POST" || upper === "PUT" || upper === "PATCH" || upper === "DELETE";
+}
+
+function buildAuthHeaders(method?: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (inMemorySessionToken) {
+    headers.Authorization = `Bearer ${inMemorySessionToken}`;
+  }
+  if (inMemoryCsrfToken && isStateChangingMethod(method)) {
+    headers["X-CSRF-Token"] = inMemoryCsrfToken;
+  }
+  return headers;
+}
+
+export function getHostedLoginUrl(nextPath = "/"): string {
+  const safeNext =
+    nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/";
+  const base = getApiBaseUrl();
+  return `${base}/api/v1/auth/login?next=${encodeURIComponent(safeNext)}`;
 }
 
 export function getApiBaseUrl(): string {
@@ -164,9 +235,10 @@ async function requestJson<T>(
 ): Promise<T> {
   const response = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
+    credentials: init.credentials ?? getRequestCredentials(),
     headers: {
       Accept: "application/json",
-      ...buildAuthHeaders(),
+      ...buildAuthHeaders(init.method),
       ...(init.body && !(init.body instanceof FormData)
         ? { "Content-Type": "application/json" }
         : {}),
@@ -183,6 +255,7 @@ async function requestJson<T>(
 
   if (response.status === 401) {
     inMemorySessionToken = null;
+    inMemoryCsrfToken = null;
     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
       window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
     }
@@ -217,6 +290,7 @@ export async function fetchBackendHealth(
   const payload: unknown = await response.json().catch(() => null);
 
   if (isHealthResponse(payload)) {
+    hostedCookieAuthEnabled = payload.database.backend === "postgres";
     return payload;
   }
 
@@ -253,9 +327,10 @@ export async function extractResumeFile(
 
   const response = await fetch(`${getApiBaseUrl()}/api/v1/resumes/extract`, {
     method: "POST",
+    credentials: getRequestCredentials(),
     headers: {
       Accept: "application/json",
-      ...buildAuthHeaders(),
+      ...buildAuthHeaders("POST"),
     },
     body: formData,
     signal,
@@ -269,6 +344,7 @@ export async function extractResumeFile(
 
   if (response.status === 401) {
     inMemorySessionToken = null;
+    inMemoryCsrfToken = null;
     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
       window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
     }
@@ -1173,15 +1249,23 @@ export async function exportApplicationPackage(
     `${getApiBaseUrl()}/api/v1/profiles/${encodeURIComponent(profileId)}/applications/${encodeURIComponent(prepId)}/export`,
     {
       method: "POST",
+      credentials: getRequestCredentials(),
       headers: {
         "Content-Type": "application/json",
-        ...buildAuthHeaders(),
+        ...buildAuthHeaders("POST"),
       },
       body: JSON.stringify({ export_format: exportFormat }),
       signal,
     },
   );
   if (!response.ok) {
+    if (response.status === 401) {
+      inMemorySessionToken = null;
+      inMemoryCsrfToken = null;
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+      }
+    }
     let message = "Failed to export application materials";
     let code = `http_${response.status}`;
     try {
@@ -1194,6 +1278,262 @@ export async function exportApplicationPackage(
     throw new ApiClientError(message, { status: response.status, code });
   }
   return response.blob();
+}
+
+export async function getDocumentStorageCapabilities(
+  signal?: AbortSignal,
+): Promise<DocumentStorageCapabilitiesResponse> {
+  return requestJson<DocumentStorageCapabilitiesResponse>(
+    "/api/v1/documents/capabilities",
+    { method: "GET", signal },
+    "Failed to inspect document storage capabilities",
+  );
+}
+
+export async function createDocumentUploadIntent(
+  payload: {
+    filename: string;
+    content_type?: string | null;
+    declared_size_bytes?: number | null;
+    expected_sha256?: string | null;
+    profile_id?: string | null;
+    document_kind?: DocumentKind;
+  },
+  signal?: AbortSignal,
+): Promise<DocumentUploadIntentResponse> {
+  return requestJson<DocumentUploadIntentResponse>(
+    "/api/v1/documents/upload-intent",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    "Failed to prepare secure upload URL",
+  );
+}
+
+export async function completeDocumentUpload(
+  documentId: string,
+  payload: {
+    declared_size_bytes?: number | null;
+    declared_sha256?: string | null;
+  } = {},
+  signal?: AbortSignal,
+): Promise<CompleteDocumentUploadResponse> {
+  return requestJson<CompleteDocumentUploadResponse>(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/complete`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    "Failed to verify uploaded document",
+  );
+}
+
+export async function listDocuments(
+  params?: { profile_id?: string | null; document_kind?: DocumentKind | null },
+  signal?: AbortSignal,
+): Promise<DocumentListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.profile_id) qs.set("profile_id", params.profile_id);
+  if (params?.document_kind) qs.set("document_kind", params.document_kind);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<DocumentListResponse>(
+    `/api/v1/documents${suffix}`,
+    { method: "GET", signal },
+    "Failed to list stored documents",
+  );
+}
+
+export async function getDocumentDownloadUrl(
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<DocumentDownloadUrlResponse> {
+  return requestJson<DocumentDownloadUrlResponse>(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/download-url`,
+    { method: "GET", signal },
+    "Failed to authorize document download",
+  );
+}
+
+export async function deleteDocumentAsset(
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<DocumentAssetResponse> {
+  return requestJson<DocumentAssetResponse>(
+    `/api/v1/documents/${encodeURIComponent(documentId)}`,
+    { method: "DELETE", signal },
+    "Failed to delete stored document",
+  );
+}
+
+export async function getExportDownloadUrl(
+  profileId: string,
+  prepId: string,
+  exportId: string,
+  signal?: AbortSignal,
+): Promise<DocumentDownloadUrlResponse> {
+  return requestJson<DocumentDownloadUrlResponse>(
+    `/api/v1/profiles/${encodeURIComponent(profileId)}/applications/${encodeURIComponent(prepId)}/exports/${encodeURIComponent(exportId)}/download-url`,
+    { method: "GET", signal },
+    "Failed to authorize export download",
+  );
+}
+
+export async function downloadExportedPackageBinary(
+  profileId: string,
+  prepId: string,
+  exportId: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/profiles/${encodeURIComponent(profileId)}/applications/${encodeURIComponent(prepId)}/exports/${encodeURIComponent(exportId)}/download`,
+    {
+      method: "GET",
+      credentials: getRequestCredentials(),
+      headers: buildAuthHeaders("GET"),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    if (response.status === 401) {
+      inMemorySessionToken = null;
+      inMemoryCsrfToken = null;
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+      }
+    }
+    let message = "Failed to download exported application package";
+    let code = `http_${response.status}`;
+    try {
+      const payload = (await response.json()) as { error?: { message?: string; code?: string } };
+      if (payload?.error?.message) message = payload.error.message;
+      if (payload?.error?.code) code = payload.error.code;
+    } catch {
+      // keep fallback
+    }
+    throw new ApiClientError(message, { status: response.status, code });
+  }
+  return response.blob();
+}
+
+export async function computeFileSha256Hex(file: File): Promise<string | null> {
+  if (typeof globalThis.crypto === "undefined" || !globalThis.crypto.subtle) {
+    return null;
+  }
+  const buffer = await file.arrayBuffer();
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function uploadFileToPresignedUrl(
+  instruction: PresignedUploadInstruction,
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<void> {
+  if (typeof XMLHttpRequest !== "undefined") {
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(instruction.method, instruction.url, true);
+      xhr.withCredentials = false;
+      for (const [k, v] of Object.entries(instruction.headers)) {
+        xhr.setRequestHeader(k, v);
+      }
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
+          onProgress?.(pct);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100);
+          resolve();
+          return;
+        }
+        const expired = xhr.status === 403 || xhr.status === 400;
+        reject(
+          new ApiClientError(
+            expired
+              ? "Direct upload link expired or was rejected by private storage. Request a fresh upload link and retry."
+              : `Direct upload to private storage failed (HTTP ${xhr.status}).`,
+            {
+              status: xhr.status,
+              code: expired ? "upload_intent_expired" : "presigned_upload_failed",
+            },
+          ),
+        );
+      };
+      xhr.onerror = () => {
+        reject(
+          new ApiClientError(
+            "Network error while uploading directly to private object storage.",
+            { status: 0, code: "presigned_upload_network_error" },
+          ),
+        );
+      };
+      xhr.send(file);
+    });
+    return;
+  }
+
+  const response = await fetch(instruction.url, {
+    method: instruction.method,
+    credentials: "omit",
+    headers: instruction.headers,
+    body: file,
+  });
+  if (!response.ok) {
+    const expired = response.status === 403 || response.status === 400;
+    throw new ApiClientError(
+      expired
+        ? "Direct upload link expired or was rejected by private storage. Request a fresh upload link and retry."
+        : `Direct upload to private storage failed (HTTP ${response.status}).`,
+      {
+        status: response.status,
+        code: expired ? "upload_intent_expired" : "presigned_upload_failed",
+      },
+    );
+  }
+  onProgress?.(100);
+}
+
+export async function uploadResumeViaDocumentWorkflow(
+  file: File,
+  options?: {
+    profileId?: string | null;
+    onProgress?: (percent: number) => void;
+    onStageChange?: (stage: "requesting_url" | "uploading" | "verifying") => void;
+    signal?: AbortSignal;
+  },
+): Promise<CompleteDocumentUploadResponse> {
+  options?.onStageChange?.("requesting_url");
+  const sha256 = await computeFileSha256Hex(file);
+  const intent = await createDocumentUploadIntent(
+    {
+      filename: file.name,
+      content_type: file.type || null,
+      declared_size_bytes: file.size,
+      expected_sha256: sha256,
+      profile_id: options?.profileId ?? null,
+      document_kind: "resume_source",
+    },
+    options?.signal,
+  );
+  options?.onStageChange?.("uploading");
+  await uploadFileToPresignedUrl(intent.upload, file, options?.onProgress);
+  options?.onStageChange?.("verifying");
+  return completeDocumentUpload(
+    intent.document.document_id,
+    {
+      declared_size_bytes: file.size,
+      declared_sha256: sha256,
+    },
+    options?.signal,
+  );
 }
 
 export async function createInterviewWorkspace(
@@ -1446,5 +1786,355 @@ export async function invalidateLocalSessionToken(
     "Failed to invalidate local API session token",
   );
   clearLocalApiToken();
+  clearHostedCsrfToken();
+  return res;
+}
+
+export function isHostedSessionResponse(
+  payload: HostedSessionStatusResponse | LocalSessionStatusResponse,
+): payload is HostedSessionStatusResponse {
+  return "auth_mode" in payload && payload.auth_mode === "hosted_oidc";
+}
+
+export async function getHostedSessionStatus(
+  signal?: AbortSignal,
+): Promise<HostedSessionStatusResponse> {
+  const res = await requestJson<HostedSessionStatusResponse>(
+    "/api/v1/auth/session",
+    { method: "GET", credentials: "include", signal },
+    "Failed to load hosted authentication session",
+  );
+  hostedCookieAuthEnabled = true;
+  setHostedCsrfToken(res.csrf_token);
+  return res;
+}
+
+export async function rotateHostedSession(
+  signal?: AbortSignal,
+): Promise<HostedSessionStatusResponse> {
+  const res = await requestJson<HostedSessionStatusResponse>(
+    "/api/v1/auth/session/rotate",
+    { method: "POST", credentials: "include", signal },
+    "Failed to rotate hosted authentication session",
+  );
+  hostedCookieAuthEnabled = true;
+  setHostedCsrfToken(res.csrf_token);
+  return res;
+}
+
+export async function switchHostedTenant(
+  tenantId: string,
+  signal?: AbortSignal,
+): Promise<HostedSessionStatusResponse> {
+  const res = await requestJson<HostedSessionStatusResponse>(
+    "/api/v1/auth/switch-tenant",
+    {
+      method: "POST",
+      credentials: "include",
+      body: JSON.stringify({ tenant_id: tenantId }),
+      signal,
+    },
+    "Failed to switch active tenant",
+  );
+  hostedCookieAuthEnabled = true;
+  setHostedCsrfToken(res.csrf_token);
+  return res;
+}
+
+export interface CoordinatorDiscoveryRunSummary {
+  run_id: string | null;
+  owner_id: string;
+  source_id: string | null;
+  status: string;
+  affected_job_ids: string[];
+  employers_resolved: number;
+  employers_researched: number;
+  vacancies_verified: number;
+  decisions_evaluated: number;
+  warnings: string[];
+  errors: string[];
+  started_at: string;
+  finished_at: string;
+}
+
+export interface CoordinatorProfileRunSummary {
+  owner_id: string;
+  profile_id: string;
+  reason: string;
+  status: string;
+  vacancies_verified: number;
+  vacancies_failed: number;
+  decisions_evaluated: number;
+  decisions_skipped_fresh: number;
+  warnings: string[];
+  errors: string[];
+  started_at: string;
+  finished_at: string;
+}
+
+export interface CoordinatorStatusSummary {
+  processed_crawl_run_count: number;
+  recent_discovery_runs: CoordinatorDiscoveryRunSummary[];
+  recent_profile_runs: CoordinatorProfileRunSummary[];
+}
+
+export async function getCoordinatorStatus(
+  signal?: AbortSignal,
+): Promise<CoordinatorStatusSummary> {
+  return requestJson<CoordinatorStatusSummary>(
+    "/api/v1/coordinator/status",
+    { method: "GET", signal },
+    "Failed to load coordinator status",
+  );
+}
+
+export async function refreshCoordinatorActionQueue(
+  profileId: string,
+  options: {
+    forceRefresh?: boolean;
+    verifyVacancies?: boolean;
+    checkVacancyUrls?: boolean;
+  } = {},
+  signal?: AbortSignal,
+): Promise<CoordinatorProfileRunSummary> {
+  return requestJson<CoordinatorProfileRunSummary>(
+    `/api/v1/coordinator/profiles/${encodeURIComponent(profileId)}/action-queue/refresh`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        force_refresh: options.forceRefresh ?? false,
+        verify_vacancies: options.verifyVacancies ?? true,
+        check_vacancy_urls: options.checkVacancyUrls ?? false,
+      }),
+      signal,
+    },
+    "Failed to refresh prioritized action queue",
+  );
+}
+
+export async function logoutHostedSession(
+  signal?: AbortSignal,
+): Promise<HostedLogoutResponse> {
+  const res = await requestJson<HostedLogoutResponse>(
+    "/api/v1/auth/logout",
+    { method: "POST", credentials: "include", signal },
+    "Failed to log out of hosted session",
+  );
+  clearHostedCsrfToken();
+  return res;
+}
+
+export async function getConsentPolicyCatalog(
+  signal?: AbortSignal,
+): Promise<ConsentPolicyCatalogResponse> {
+  return requestJson<ConsentPolicyCatalogResponse>(
+    "/api/v1/consent/policy",
+    { method: "GET", signal },
+    "Failed to load external AI consent policy catalog",
+  );
+}
+
+export async function listConsentGrants(
+  params?: { consent_purpose?: ConsentPurpose; status?: ConsentGrantStatus },
+  signal?: AbortSignal,
+): Promise<ConsentGrantListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.consent_purpose) qs.set("consent_purpose", params.consent_purpose);
+  if (params?.status) qs.set("status", params.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<ConsentGrantListResponse>(
+    `/api/v1/consent/grants${suffix}`,
+    { method: "GET", signal },
+    "Failed to load consent grants",
+  );
+}
+
+export async function grantExternalAIConsent(
+  payload: {
+    consent_purpose: ConsentPurpose;
+    provider?: "gemini";
+    model_tiers?: GeminiModelTier[];
+    allowed_model_ids?: string[];
+    data_categories?: ConsentDataCategory[];
+    include_document_content?: boolean;
+    expires_in_days?: number | null;
+    acknowledge_disclosure: boolean;
+    grant_note?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<GrantConsentResponse> {
+  return requestJson<GrantConsentResponse>(
+    "/api/v1/consent/grants",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    "Failed to persist external AI consent grant",
+  );
+}
+
+export async function revokeExternalAIConsent(
+  grantId: string,
+  reason?: string | null,
+  signal?: AbortSignal,
+): Promise<AIConsentGrantResponse> {
+  return requestJson<AIConsentGrantResponse>(
+    `/api/v1/consent/grants/${encodeURIComponent(grantId)}/revoke`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason: reason ?? null }),
+      signal,
+    },
+    "Failed to revoke external AI consent grant",
+  );
+}
+
+export async function listConsentEvents(
+  limit = 50,
+  signal?: AbortSignal,
+): Promise<ConsentEventListResponse> {
+  return requestJson<ConsentEventListResponse>(
+    `/api/v1/consent/events?limit=${encodeURIComponent(String(limit))}`,
+    { method: "GET", signal },
+    "Failed to load AI consent audit events",
+  );
+}
+
+export async function checkConsentReadiness(
+  payload: {
+    consent_purpose: ConsentPurpose;
+    provider?: "gemini";
+    model_tier?: GeminiModelTier;
+    required_categories?: ConsentDataCategory[];
+    include_document_content?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<ConsentCheckResponse> {
+  return requestJson<ConsentCheckResponse>(
+    "/api/v1/consent/check",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    "Failed to check external AI consent readiness",
+  );
+}
+
+export async function listWorkflows(
+  params?: {
+    status?: WorkflowStatus;
+    workflow_kind?: WorkflowKind;
+    source_id?: string;
+    profile_id?: string;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<WorkflowListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.status) qs.set("status", params.status);
+  if (params?.workflow_kind) qs.set("workflow_kind", params.workflow_kind);
+  if (params?.source_id) qs.set("source_id", params.source_id);
+  if (params?.profile_id) qs.set("profile_id", params.profile_id);
+  if (typeof params?.limit === "number") qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<WorkflowListResponse>(
+    `/api/v1/workflows${suffix}`,
+    { method: "GET", signal },
+    "Failed to load workflow history",
+  );
+}
+
+export async function getWorkflow(
+  workflowId: string,
+  signal?: AbortSignal,
+): Promise<WorkflowRunResponse> {
+  return requestJson<WorkflowRunResponse>(
+    `/api/v1/workflows/${encodeURIComponent(workflowId)}`,
+    { method: "GET", signal },
+    "Failed to load workflow status",
+  );
+}
+
+export async function enqueueDiscoveryWorkflow(
+  payload: { source_id: string; idempotency_key?: string | null; execute_now?: boolean },
+  signal?: AbortSignal,
+): Promise<WorkflowRunResponse> {
+  return requestJson<WorkflowRunResponse>(
+    "/api/v1/workflows/discovery/enqueue",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    "Failed to enqueue discovery workflow",
+  );
+}
+
+export async function retryWorkflow(
+  workflowId: string,
+  executeNow = true,
+  signal?: AbortSignal,
+): Promise<WorkflowRunResponse> {
+  return requestJson<WorkflowRunResponse>(
+    `/api/v1/workflows/${encodeURIComponent(workflowId)}/retry`,
+    {
+      method: "POST",
+      body: JSON.stringify({ execute_now: executeNow }),
+      signal,
+    },
+    "Failed to retry workflow",
+  );
+}
+
+export async function resumeWorkflow(
+  workflowId: string,
+  signal?: AbortSignal,
+): Promise<WorkflowRunResponse> {
+  return requestJson<WorkflowRunResponse>(
+    `/api/v1/workflows/${encodeURIComponent(workflowId)}/resume`,
+    { method: "POST", signal },
+    "Failed to resume workflow",
+  );
+}
+
+export async function cancelWorkflow(
+  workflowId: string,
+  signal?: AbortSignal,
+): Promise<WorkflowRunResponse> {
+  return requestJson<WorkflowRunResponse>(
+    `/api/v1/workflows/${encodeURIComponent(workflowId)}/cancel`,
+    { method: "POST", signal },
+    "Failed to cancel workflow",
+  );
+}
+
+export async function getAccountDeletionStatus(
+  signal?: AbortSignal,
+): Promise<AccountDeletionStatusResponse> {
+  return requestJson<AccountDeletionStatusResponse>(
+    "/api/v1/account/deletion-status",
+    { method: "GET", signal },
+    "Failed to load account deletion status",
+  );
+}
+
+export async function deleteAuthenticatedAccount(
+  confirmation: string,
+  signal?: AbortSignal,
+): Promise<AccountDeletionStatusResponse> {
+  const res = await requestJson<AccountDeletionStatusResponse>(
+    "/api/v1/account/delete",
+    {
+      method: "POST",
+      body: JSON.stringify({ confirmation }),
+      signal,
+    },
+    "Failed to delete account",
+  );
+  if (res.records_purged) {
+    clearHostedCsrfToken();
+  }
   return res;
 }

@@ -105,6 +105,10 @@ def test_new_encrypted_database_creation_and_reopen_with_same_key(
         (6, "0006_opportunity_decisions"),
         (7, "0007_application_preparation"),
         (8, "0008_interview_preparation"),
+        (9, "0009_private_object_storage"),
+        (10, "0010_durable_consent"),
+        (11, "0011_durable_workflows"),
+        (12, "0012_security_ops_hardening"),
     ]
     storage_2.close()
 

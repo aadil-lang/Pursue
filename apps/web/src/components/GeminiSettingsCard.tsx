@@ -12,13 +12,18 @@ import {
 
 interface GeminiSettingsCardProps {
   onStatusChanged?: (status: GeminiStatusResponse) => void;
+  isHostedMode?: boolean;
 }
 
-export function GeminiSettingsCard({ onStatusChanged }: GeminiSettingsCardProps) {
+export function GeminiSettingsCard({
+  onStatusChanged,
+  isHostedMode = false,
+}: GeminiSettingsCardProps) {
   const [status, setStatus] = useState<GeminiStatusResponse | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [authLocked, setAuthLocked] = useState(false);
   const [feedback, setFeedback] = useState<{
     kind: "ok" | "err";
     message: string;
@@ -28,11 +33,22 @@ export function GeminiSettingsCard({ onStatusChanged }: GeminiSettingsCardProps)
     async (signal?: AbortSignal) => {
       setLoading(true);
       try {
+        setAuthLocked(false);
         const res = await getGeminiStatus(signal);
         setStatus(res);
         onStatusChanged?.(res);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        if (
+          err instanceof ApiClientError &&
+          (err.status === 401 ||
+            err.code === "unauthorized" ||
+            err.code === "authentication_required" ||
+            err.code === "session_invalidated")
+        ) {
+          setAuthLocked(true);
+          return;
+        }
         setFeedback({
           kind: "err",
           message:
@@ -134,14 +150,18 @@ export function GeminiSettingsCard({ onStatusChanged }: GeminiSettingsCardProps)
     }
   };
 
-  const badgeClass = status?.configured
-    ? "badge badge--ok"
-    : "badge badge--neutral";
+  const badgeClass = authLocked
+    ? "badge badge--warn"
+    : status?.configured
+      ? "badge badge--ok"
+      : "badge badge--neutral";
   const badgeText = loading
     ? "Checking..."
-    : status?.configured
-      ? "Credential Configured"
-      : "Disabled (No Key)";
+    : authLocked
+      ? "Session Locked"
+      : status?.configured
+        ? "Credential Configured"
+        : "Disabled (No Key)";
 
   return (
     <section className="card" aria-labelledby="gemini-settings-heading">
@@ -151,13 +171,20 @@ export function GeminiSettingsCard({ onStatusChanged }: GeminiSettingsCardProps)
             Gemini AI Provider &amp; Credential Security
           </h2>
           <p className="card__subtitle">
-            Optional user-provided API key stored exclusively in your OS
-            credential manager (Windows Credential Manager / macOS Keychain /
-            Linux Secret Service).
+            {isHostedMode
+              ? "Optional Gemini API configuration managed server-side on your hosted deployment."
+              : "Optional user-provided API key stored exclusively in your OS credential manager (Windows Credential Manager / macOS Keychain / Linux Secret Service)."}
           </p>
         </div>
         <span className={badgeClass}>{badgeText}</span>
       </div>
+
+      {authLocked && (
+        <p className="muted status-note" role="status">
+          Session is currently locked. Unlock your session above or in Backend Connection below to
+          inspect or update Gemini AI configuration.
+        </p>
+      )}
 
       {status && (
         <dl className="metrics">
@@ -181,52 +208,56 @@ export function GeminiSettingsCard({ onStatusChanged }: GeminiSettingsCardProps)
             <dd>
               When you explicitly consent to an AI operation, only the inspected
               sanitized text is transmitted to{" "}
-              <code>generativelanguage.googleapis.com</code>. Local SQLCipher
-              data and credentials stay on-device.
+              <code>generativelanguage.googleapis.com</code>.{" "}
+              {isHostedMode
+                ? "Encrypted PostgreSQL candidate data and credentials never transmit automatically."
+                : "Local SQLCipher data and credentials stay on-device."}
             </dd>
           </div>
         </dl>
       )}
 
-      <form className="subform" onSubmit={(e) => void handleSaveKey(e)}>
-        <div className="form-grid">
-          <label className="field field--full">
-            <span className="field__label">
-              Gemini API Key (stored in OS credential store, never returned to UI)
-            </span>
-            <input
-              className="input"
-              type="password"
-              autoComplete="off"
-              value={apiKeyInput}
-              onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder="Paste your Gemini API key..."
-              disabled={busy}
-            />
-          </label>
-        </div>
-        <div className="subform__actions">
-          <button type="submit" className="button" disabled={busy}>
-            Save Key to OS Credential Store
-          </button>
-          <button
-            type="button"
-            className="button button--secondary"
-            onClick={() => void handleVerify()}
-            disabled={busy || !status?.configured}
-          >
-            Verify Connection
-          </button>
-          <button
-            type="button"
-            className="button button--danger"
-            onClick={() => void handleRemove()}
-            disabled={busy || !status?.configured}
-          >
-            Remove Key
-          </button>
-        </div>
-      </form>
+      {!isHostedMode && !authLocked && (
+        <form className="subform" onSubmit={(e) => void handleSaveKey(e)}>
+          <div className="form-grid">
+            <label className="field field--full">
+              <span className="field__label">
+                Gemini API Key (stored in OS credential store, never returned to UI)
+              </span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="off"
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder="Paste your Gemini API key..."
+                disabled={busy}
+              />
+            </label>
+          </div>
+          <div className="subform__actions">
+            <button type="submit" className="button" disabled={busy}>
+              Save Key to OS Credential Store
+            </button>
+            <button
+              type="button"
+              className="button button--secondary"
+              onClick={() => void handleVerify()}
+              disabled={busy || !status?.configured}
+            >
+              Verify Connection
+            </button>
+            <button
+              type="button"
+              className="button button--danger"
+              onClick={() => void handleRemove()}
+              disabled={busy || !status?.configured}
+            >
+              Remove Key
+            </button>
+          </div>
+        </form>
+      )}
 
       {feedback && (
         <div

@@ -142,6 +142,7 @@ class ApplicationExportResponseSchema(BaseModel):
     content_sha256: str
     byte_size: int
     exported_at: str
+    document_id: str | None = None
 
 
 class DecisionBriefSchema(BaseModel):

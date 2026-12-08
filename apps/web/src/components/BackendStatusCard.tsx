@@ -1,16 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import type { HealthResponse } from "@pursue/contracts";
+import type { HealthResponse, HostedSessionStatusResponse } from "@pursue/contracts";
 import {
   ApiClientError,
   clearLocalApiToken,
   fetchBackendHealth,
   getApiBaseUrl,
+  getHostedLoginUrl,
+  getHostedSessionStatus,
   getLocalSessionStatus,
   hasLocalApiToken,
   invalidateLocalSessionToken,
+  logoutHostedSession,
+  rotateHostedSession,
   setLocalApiToken,
+  switchHostedTenant,
 } from "@/lib/api-client";
 
 type FetchState =
@@ -18,9 +23,15 @@ type FetchState =
   | { kind: "loaded"; data: HealthResponse; checkedAt: string }
   | { kind: "error"; message: string; code: string };
 
-export function BackendStatusCard() {
+interface BackendStatusCardProps {
+  onSessionUpdated?: () => void;
+}
+
+export function BackendStatusCard({ onSessionUpdated }: BackendStatusCardProps = {}) {
   const [state, setState] = useState<FetchState>({ kind: "loading" });
   const [tokenInput, setTokenInput] = useState("");
+  const [hostedSession, setHostedSession] = useState<HostedSessionStatusResponse | null>(null);
+  const [tokenLoaded, setTokenLoaded] = useState<boolean>(hasLocalApiToken());
   const [sessionState, setSessionState] = useState<string>(
     hasLocalApiToken()
       ? "In-memory bearer token loaded"
@@ -36,6 +47,16 @@ export function BackendStatusCard() {
         data,
         checkedAt: new Date().toLocaleTimeString(),
       });
+      if (data.database.backend === "postgres") {
+        try {
+          const hs = await getHostedSessionStatus(signal);
+          setHostedSession(hs);
+          setSessionState(`Hosted OIDC session active (tenant ${hs.tenant_id})`);
+        } catch {
+          setHostedSession(null);
+          setSessionState("Not signed in (hosted OIDC cookie required)");
+        }
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
@@ -51,7 +72,7 @@ export function BackendStatusCard() {
       setState({
         kind: "error",
         message:
-          "Cannot reach the local FastAPI backend. Ensure it is running on the configured local address.",
+          "Cannot reach the PURSUE FastAPI backend. Ensure it is running on the configured address.",
         code: "connection_failed",
       });
     }
@@ -81,12 +102,15 @@ export function BackendStatusCard() {
         ? "Backend Unreachable"
         : "Checking...";
 
+  const isHostedBackend =
+    state.kind === "loaded" && state.data.database.backend === "postgres";
+
   return (
     <section className="card" aria-labelledby="backend-status-heading">
       <div className="card__header">
         <div>
           <h2 id="backend-status-heading" className="card__title">
-            Local Backend Connection
+            {isHostedBackend ? "Hosted Backend Connection" : "Local Backend Connection"}
           </h2>
           <p className="card__subtitle">
             Target endpoint: <code>{getApiBaseUrl()}/health</code>
@@ -124,9 +148,11 @@ export function BackendStatusCard() {
             <dt>Database Boundary</dt>
             <dd>
               {state.data.database.backend} ({state.data.database.status}) &mdash;{" "}
-              {state.data.database.encrypted
-                ? "Encrypted (SQLCipher)"
-                : "Unencrypted"}
+              {state.data.database.backend === "postgres"
+                ? "PostgreSQL (RLS + Envelope KMS)"
+                : state.data.database.encrypted
+                  ? "Encrypted (SQLCipher)"
+                  : "Unencrypted"}
             </dd>
           </div>
           <div className="metric">
@@ -156,39 +182,104 @@ export function BackendStatusCard() {
       </div>
 
       <hr />
-      <div>
-        <h3 className="card__title">Local API Session Authentication</h3>
-        <p className="card__subtitle">
-          {sessionState}. Stored strictly in JS memory — never saved in localStorage or sessionStorage.
-          In local development, inspect OS Credential Manager (<code>pursue.local.api</code>) or{" "}
-          <code>PURSUE_API_SESSION_TOKEN</code>.
-        </p>
-        <div className="form-grid">
-          <label className="field field--full">
-            <span className="field__label">Local API Bearer Token</span>
-            <input
-              type="password"
-              className="input"
-              autoComplete="off"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Paste local session token..."
-            />
-          </label>
+      {state.kind === "loaded" && state.data.database.backend === "postgres" ? (
+        <div>
+          <h3 className="card__title">Hosted OIDC &amp; Server Session</h3>
+          <p className="card__subtitle">
+            {sessionState}. Authentication uses server-managed HttpOnly cookies and verified
+            tenant memberships; provider tokens are never exposed to browser JavaScript.
+          </p>
+          {hostedSession?.authenticated ? (
+            <div className="stack">
+              <dl className="metrics">
+                <div className="metric">
+                  <dt>User</dt>
+                  <dd>{hostedSession.primary_email ?? hostedSession.user_id}</dd>
+                </div>
+                <div className="metric">
+                  <dt>Active Tenant</dt>
+                  <dd>
+                    <code>{hostedSession.tenant_id}</code> ({hostedSession.role})
+                  </dd>
+                </div>
+              </dl>
+              <div className="card__actions">
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  onClick={async () => {
+                    const rotated = await rotateHostedSession();
+                    setHostedSession(rotated);
+                    setSessionState(`Session rotated cleanly (tenant ${rotated.tenant_id})`);
+                  }}
+                >
+                  Rotate Cookie Session
+                </button>
+                {hostedSession.memberships.length > 1 && (
+                  <select
+                    aria-label="Switch active tenant"
+                    className="input"
+                    value={hostedSession.tenant_id ?? ""}
+                    onChange={async (e) => {
+                      const nextTenant = e.target.value;
+                      if (!nextTenant) return;
+                      const switched = await switchHostedTenant(nextTenant);
+                      setHostedSession(switched);
+                      setSessionState(`Switched tenant to ${switched.tenant_id}`);
+                    }}
+                  >
+                    {hostedSession.memberships.map((m) => (
+                      <option key={m.tenant_id} value={m.tenant_id}>
+                        {m.tenant_id} ({m.role})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  onClick={async () => {
+                    await logoutHostedSession();
+                    setHostedSession(null);
+                    setSessionState("Signed out and server session revoked");
+                    onSessionUpdated?.();
+                  }}
+                >
+                  Sign Out
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="card__actions">
+              <a href={getHostedLoginUrl("/")} className="button">
+                Sign In with OIDC
+              </a>
+            </div>
+          )}
         </div>
-        <div className="card__actions">
-          <button
-            type="button"
-            className="button button--secondary"
-            disabled={!tokenInput.trim()}
-            onClick={async () => {
+      ) : (
+        <div>
+          <h3 className="card__title">Local API Session Authentication</h3>
+          <p className="card__subtitle">
+            {sessionState}. Stored strictly in JS memory — never saved in localStorage or sessionStorage.
+            In local development, inspect OS Credential Manager (<code>pursue.local.api</code>) or{" "}
+            <code>PURSUE_API_SESSION_TOKEN</code>.
+          </p>
+          <form
+            className="status-note"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!tokenInput.trim()) return;
               setLocalApiToken(tokenInput);
               setTokenInput("");
+              setTokenLoaded(true);
               try {
                 const st = await getLocalSessionStatus();
                 setSessionState(`Authenticated (${st.storage})`);
+                onSessionUpdated?.();
               } catch (err) {
                 clearLocalApiToken();
+                setTokenLoaded(false);
                 setSessionState(
                   err instanceof ApiClientError
                     ? `Rejected (${err.code})`
@@ -197,35 +288,64 @@ export function BackendStatusCard() {
               }
             }}
           >
-            Unlock Local Session
-          </button>
-          <button
-            type="button"
-            className="button button--secondary"
-            onClick={() => {
-              clearLocalApiToken();
-              setSessionState("Cleared in-memory bearer token");
-            }}
-          >
-            Clear Browser Token
-          </button>
-          <button
-            type="button"
-            className="button button--secondary"
-            onClick={async () => {
-              try {
-                await invalidateLocalSessionToken();
-                setSessionState("Backend session invalidated");
-              } catch {
-                clearLocalApiToken();
-                setSessionState("Cleared token");
-              }
-            }}
-          >
-            Invalidate Backend Session
-          </button>
+            <div className="form-grid">
+              <label className="field field--full">
+                <span className="field__label">Local API Bearer Token</span>
+                <input
+                  type="password"
+                  className="input"
+                  autoComplete="off"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="Paste local session token..."
+                />
+              </label>
+            </div>
+            <div className="card__actions">
+              <button
+                type="submit"
+                className="button button--secondary"
+                disabled={!tokenInput.trim()}
+              >
+                Unlock Local Session
+              </button>
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={!tokenLoaded}
+                onClick={() => {
+                  clearLocalApiToken();
+                  setTokenLoaded(false);
+                  setSessionState("Cleared in-memory bearer token");
+                  onSessionUpdated?.();
+                }}
+              >
+                Clear Browser Token
+              </button>
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={!tokenLoaded}
+                onClick={async () => {
+                  try {
+                    await invalidateLocalSessionToken();
+                    setTokenLoaded(false);
+                    setSessionState("Backend session invalidated");
+                    onSessionUpdated?.();
+                  } catch {
+                    clearLocalApiToken();
+                    setTokenLoaded(false);
+                    setSessionState("Cleared token");
+                    onSessionUpdated?.();
+                  }
+                }}
+              >
+                Invalidate Backend Session
+              </button>
+            </div>
+          </form>
         </div>
-      </div>
+      )}
     </section>
   );
 }

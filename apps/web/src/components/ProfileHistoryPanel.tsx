@@ -7,11 +7,13 @@ import { ApiClientError, getProfileVersions } from "@/lib/api-client";
 interface ProfileHistoryPanelProps {
   profileId: string;
   refreshToken: number;
+  isHostedMode?: boolean;
 }
 
 export function ProfileHistoryPanel({
   profileId,
   refreshToken,
+  isHostedMode = false,
 }: ProfileHistoryPanelProps) {
   const [versions, setVersions] = useState<ProfileVersionResponse[]>([]);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
@@ -61,8 +63,9 @@ export function ProfileHistoryPanel({
         <div>
           <h2 className="card__title">Profile Version History</h2>
           <p className="card__subtitle">
-            Immutable snapshots of profile changes stored in encrypted SQLCipher
-            persistence.
+            {isHostedMode
+              ? "Immutable snapshots of profile changes stored in encrypted PostgreSQL persistence."
+              : "Immutable snapshots of profile changes stored in encrypted SQLCipher persistence."}
           </p>
         </div>
         <button

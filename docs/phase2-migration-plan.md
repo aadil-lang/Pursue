@@ -59,45 +59,44 @@ Each milestone is gated by strict entry/exit verification criteria and preserves
 - **Tests Required:** Automated smoke script verifying `/`, `/api/v1/health`, and multipart PDF extract (<4.5 MB) on Vercel Preview URL.
 - **Dependencies / Blockers:** Requires Vercel project linkage + `vercel` CLI/GitHub integration (cannot run offline).
 
-### Step P2-01: PostgreSQL Schema, Migrations & RLS Foundation
+### Step P2-01: PostgreSQL Schema, Migrations & RLS Foundation *(Implemented & Verified Against Real PostgreSQL 16)*
 - **Objective:** Provision Marketplace PostgreSQL (`Neon` / equivalent) and translate Phase 1's 8 SQLite migrations (`0001`–`0008`, ~34 tables) into normalized, tenant-isolated PostgreSQL DDL with Row-Level Security (RLS).
-- **Components Affected:** New `apps/api/src/pursue_api/persistence/postgres/` (or Alembic migrations), `persistence/database.py`.
+- **Components Affected:** [postgres.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/persistence/postgres.py) (`PostgresStorageBoundary`), [principal.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/core/principal.py) (`TrustedTenantPrincipal`), [postgres_migrations](file:///c:/Projects/Pursue/apps/api/src/pursue_api/persistence/postgres_migrations/__init__.py) (`0001_shared_catalog`, `0002_tenant_intel_rls`), [alembic.ini](file:///c:/Projects/Pursue/apps/api/alembic.ini), [config.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/core/config.py), [main.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/main.py).
 - **Reused Code:** Domain relational design, unique constraints, foreign keys, and audit/provenance columns from `persistence/migrations.py`.
-- **New Code:** Postgres DDL migrations (`UUID`/`TEXT` PKs, `TIMESTAMPTZ`, `BYTEA` ciphertext columns, `JSONB` for non-sensitive structural metadata), RLS policies (`ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY` scoped by `current_setting('app.current_candidate_id', true)`), and async Postgres connection helper (`psycopg` v3 async pool / PgBouncer transaction-mode compatible).
-- **Security Implications:** RLS acts as defense-in-depth behind FastAPI auth; application DB role MUST NOT have `BYPASSRLS`.
-- **Acceptance Criteria:** Clean migration from empty database; cross-tenant read/write blocked at Postgres engine level even if application `WHERE` clause is omitted.
-- **Tests Required:** Postgres integration tests (using ephemeral Postgres / testcontainers) proving RLS blocks tenant B from reading/updating/deleting tenant A rows across all candidate-owned tables.
-- **Dependencies / Blockers:** `P2-00` verified; Marketplace Postgres provisioned.
+- **New Code:** Postgres DDL migrations (`UUID` PKs, `TIMESTAMPTZ`, `BYTEA` forward-compatible `encrypted_payload` columns, `JSONB` payloads), composite cross-tenant-preventing FKs, `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped by `NULLIF(current_setting('app.current_tenant_id', true), '')::uuid`, least-privilege `pursue_app` & `pursue_public_crawler` roles, and `psycopg_pool.ConnectionPool` (`prepare_threshold=None` transaction-pooler compatible).
+- **Security Implications:** RLS acts as defense-in-depth behind `TrustedTenantPrincipal`; `pursue_app` MUST NOT own tables or hold `BYPASSRLS`; `X-Owner-ID` / `"local-default"` rejected by `TrustedTenantPrincipal`. Notice transition plaintext columns (`profile_json`, `claim`, `rendered_text`, etc.) remain temporarily populated only until `P2-02`/`P2-04` envelope encryption migrates repositories cleanly.
+- **Acceptance Criteria:** Clean migration (`upgrade`/`downgrade`/`reapply`); cross-tenant read/write/FK blocked at Postgres engine level even if application `WHERE` clause is omitted.
+- **Tests Required:** Real PostgreSQL integration tests ([test_postgres_foundation.py](file:///c:/Projects/Pursue/apps/api/tests/test_postgres_foundation.py)) proving RLS, pooling cleanup, concurrent multi-tenant transactions, and shared Zone A isolation.
+- **Dependencies / Blockers:** `P2-00` verified; local Docker daemon or `PURSUE_TEST_POSTGRES_ADMIN_DSN` required for live Postgres integration test execution.
 
-### Step P2-02: Cloud KMS & Per-Candidate Envelope Encryption
-- **Objective:** Implement envelope encryption (`KEK` in AWS/GCP Cloud KMS, per-candidate `DEK` encrypted at rest in `candidate_keys`) using `cryptography` AES-256-GCM.
-- **Components Affected:** New `apps/api/src/pursue_api/persistence/encryption.py`, `candidate_keys` table, key-rotation helper.
-- **Reused Code:** `cryptography` dependency already verified in `apps/api`; `StorageKeyProvider` abstraction pattern.
-- **New Code:** `EnvelopeCipher` (`encrypt_field(candidate_id, aad, plaintext)` / `decrypt_field(...)` binding `candidate_id || table || column` in AEAD Associated Authenticated Data), Cloud KMS client wrapper + local deterministic KMS emulator for CI tests, crypto-shredding helper (`revoke/destroy DEK` on account deletion).
-- **Security Implications:** Prevents ciphertext swapping across candidates/rows via AAD; isolates sensitive PII/resume/draft/interview text even from DB admins or backups.
-- **Acceptance Criteria:** Plaintext fields (resume text, evidence descriptions, cover letters, interview transcripts, notes) stored solely as ciphertext (`BYTEA`); crypto-shredding renders all candidate ciphertext permanently unreadable.
-- **Tests Required:** Unit + Postgres roundtrip tests for AEAD tamper rejection, cross-candidate AAD mismatch failure, DEK rotation, and crypto-shredding verification.
-- **Dependencies / Blockers:** `P2-01` (`candidate_keys` table); Cloud KMS IAM key policy provisioned.
+### Step P2-02: Cloud KMS & Per-Candidate Envelope Encryption *(Implemented & Verified with Local KMS Emulator + Real PostgreSQL 16; Live Cloud KMS Gated)*
+- **Objective:** Implement envelope encryption (`KEK` in AWS/GCP Cloud KMS, per-candidate `DEK` encrypted at rest in `tenant_encryption_keys`) using `cryptography` AES-256-GCM.
+- **Components Affected:** [encryption.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/persistence/encryption.py), [kms](file:///c:/Projects/Pursue/apps/api/src/pursue_api/integrations/kms/__init__.py) (`AWSKMSProvider`, `GCPCloudKMSProvider`, `LocalKMSEmulator`), [0003_tenant_envelope_keys.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/persistence/postgres_migrations/versions/0003_tenant_envelope_keys.py), [config.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/core/config.py), [main.py](file:///c:/Projects/Pursue/apps/api/src/pursue_api/main.py).
+- **Reused Code:** `cryptography` (`AESGCM`) & `google-auth` / `httpx` already verified in `apps/api`; `SensitiveDataFilter` log redaction.
+- **New Code:** `PayloadAAD`, `DEKCache`, `TenantKeyManager` (provisioning, status-checked caching, rotation, fail-closed revocation & crypto-shredding), `EnvelopeEncryptionService` (`encrypt_*`, `decrypt_*`, `reencrypt_bytes`), and `KMSProvider` adapters (`AWSKMSProvider`, `GCPCloudKMSProvider`, `LocalKMSEmulator`).
+- **Security Implications:** Prevents ciphertext swapping across candidates/records/purposes via `PayloadAAD`; isolates sensitive payloads from DB dumps and backups; runtime DB role (`pursue_app`) holds zero KMS infrastructure privileges; `LocalKMSEmulator` is blocked when `env='production'`.
+- **Acceptance Criteria:** Real AES-256-GCM roundtrips, tamper/wrong-AAD/cross-tenant/cross-record rejection, fail-closed missing/corrupted/revoked key behavior, KMS outage handling, rotation/re-encryption, and crypto-shredding verified against real PostgreSQL.
+- **Tests Required:** [test_envelope_encryption.py](file:///c:/Projects/Pursue/apps/api/tests/test_envelope_encryption.py) (`8` crypto/KMS/PostgreSQL tests) + full regression suite.
+- **Dependencies / Blockers:** Live AWS/GCP KMS KEK + IAM permissions required before production cloud KMS cutover (`P2-04` onward).
 
 ### Step P2-03: Hosted OIDC/Cookie Auth & Elimination of `X-Owner-ID`
-- **Objective:** Replace local bearer tokens, OS keyring auth, and `X-Owner-ID` with hosted authentication issuing signed/verified server-side `HttpOnly; Secure; SameSite=Lax` sessions.
-- **Components Affected:** `apps/api/src/pursue_api/api/deps.py`, `api/routes/profiles.py`, `core/security.py`, auth middleware/routes.
-- **Reused Code:** `validate_browser_origin_and_csrf` pattern from `core/security.py` updated for exact hosted domain allowlist.
-- **New Code:** Hosted Auth verification dependency (`get_authenticated_candidate`) extracting `sub` -> internal immutable `candidate_id` (`UUID`), DB request context middleware setting `SET LOCAL app.current_candidate_id` per transaction, CSRF double-submit or custom-header/Origin enforcement on state-changing routes.
-- **Security Implications:** Closes Phase 1 `X-Owner-ID` spoof risk completely; prevents `localStorage`/`sessionStorage` token theft.
-- **Acceptance Criteria:** Requests missing valid session fail `401 Unauthorized`; forged `X-Owner-ID` header is ignored/rejected; every DB query inside request scope runs under transaction-scoped `SET LOCAL`.
-- **Tests Required:** Auth matrix tests across all protected routes (`401` unauthenticated, `403` CSRF mismatch, tenant A vs tenant B isolation `404`/`403`).
-- **Dependencies / Blockers:** `P2-01`, hosted IdP/Auth provider chosen (Clerk / Auth.js / Supabase Auth / WorkOS).
+- **Status:** Implemented (provider-neutral OIDC + PKCE + PostgreSQL server sessions; pending live IdP selection in Decision `D2`).
+- **Objective:** Replace local bearer tokens, OS keyring auth, and `X-Owner-ID` in hosted mode with standards-compliant OIDC Authorization Code + PKCE authentication issuing server-managed PostgreSQL sessions via `HttpOnly; SameSite=Lax` cookies (`Secure` + `__Host-` in production HTTPS).
+- **Components Implemented:** `integrations/auth/oidc.py`, `persistence/auth_repository.py`, `0004_hosted_auth_and_sessions.py`, `api/routes/auth.py` (`/login`, `/callback`, `/session`, `/session/rotate`, `/switch-tenant`, `/logout`), `api/routes/profiles.py` (`get_current_principal` + `get_owner_id` hosted override), `main.py` hosted cookie + `X-CSRF-Token` middleware, and `apps/web` cookie/CSRF/OIDC sign-in UI.
+- **Security Implications:** Closes Phase 1 `X-Owner-ID` spoof risk in hosted mode, binds sessions to active `tenant_memberships` and `users` status, revokes sessions across stateless instances, and prevents `localStorage`/`sessionStorage` token theft.
+- **Tests Implemented:** OIDC PKCE/signature/nonce/issuer/audience/unverified-email/open-redirect tests (mocked IdP HTTP endpoints + real RSA JWTs), session rotation/fixation/idle-timeout/cross-instance logout tests, CSRF + Origin tests, and real Docker PostgreSQL `FORCE ROW LEVEL SECURITY` / membership isolation tests.
+- **Remaining Operational Gate (`D2`):** Concrete commercial IdP selection (Clerk / WorkOS AuthKit / Auth0 / etc.) and live hosted OIDC smoke test before production cutover.
 
 ### Step P2-04: Postgres Repositories & Encrypted Service Adapters
-- **Objective:** Implement async PostgreSQL repositories for all 7 Phase 1 domain areas (`candidate`, `discovery`, `employer`, `relevance`, `decision`, `application`, `interview`) + `ai_consent_grants`, applying envelope encryption on PII/sensitive fields while preserving existing domain service behavior.
-- **Components Affected:** `apps/api/src/pursue_api/persistence/postgres/*_repository.py`, FastAPI dependency injection, `domain/*_service.py` (minimal/async adjustments if needed).
-- **Reused Code:** Domain validation, scoring, claim-traceability, and state-transition logic across all `domain/*.py` files.
-- **New Code:** 7 Postgres repository classes + shared base transaction/encryption helper, plus split of `discovery_sources` (shared public source catalog vs tenant `candidate_source_subscriptions` if shared catalog is adopted — see Risk Register R7).
-- **Security Implications:** Metadata columns used for SQL filtering/sorting (e.g., `decision_status`, `overall_score`, `discovered_at`) remain unencrypted strictly as non-PII enums/timestamps; text payloads remain AES-256-GCM encrypted.
-- **Acceptance Criteria:** Existing FastAPI API contract (`OpenAPI` schemas and `@pursue/contracts`) passes integration suite identically against Postgres + Envelope Encryption.
-- **Tests Required:** Repository parity suite comparing Phase 1 expected behaviors across all 7 domain lifecycles on Postgres + encrypted columns.
-- **Dependencies / Blockers:** `P2-01`, `P2-02`, `P2-03`.
+- **Status:** Implemented (`0005_encrypted_repos`, `persistence/postgres_repos/*`, wired in `main.py` for `hosted_postgres`).
+- **Objective:** Replace Phase 1 SQLite/SQLCipher persistence in `hosted_postgres` mode across all 7 domain repositories (`candidate`, `discovery`, `employer`, `relevance`, `decision`, `application`, `interview`) while preserving `local` SQLCipher mode separately.
+- **Architecture:**
+  - `PostgresCandidateRepository`, `PostgresRelevanceRepository`, `PostgresDecisionRepository`, `PostgresApplicationRepository`, `PostgresInterviewRepository`: Zone B tenant-owned tables protected by `FORCE ROW LEVEL SECURITY`, `tenant_transaction(TrustedTenantPrincipal)`, composite tenant FKs, and per-record `EnvelopeEncryptionService` (`AES-256-GCM` + `PayloadAAD(tenant_id, table, record_id, purpose, kv)`).
+  - `PostgresDiscoveryRepository`: Hybrid split — shared Zone A `public_discovery_sources`, `public_crawl_runs`, `public_jobs`, `public_job_observations` written only through `SECURITY DEFINER` catalog functions (`pub_*`) while `tenant_source_subscriptions` lives in Zone B under RLS so candidates share public job intelligence without leaking subscriptions or PII.
+  - `PostgresEmployerRepository`: Shared Zone A `public_employers`, `public_employer_aliases`, `public_employer_evidence`, `public_employer_snapshots`, `public_vacancy_verifications`, `public_job_duplicate_relations`, `public_employer_research_runs` with zero candidate PII.
+  - Migration `0005_encrypted_repos` enforces `CHECK` constraints keeping legacy transition plaintext columns `NULL` and requiring non-null `encrypted_payload` + `encryption_key_version` on all migrated Zone B candidate tables.
+- **Note on AI Consent (`P2-06`):** `AISuggestionService` profile persistence uses `PostgresCandidateRepository`; durable multi-instance `ai_consent_grants` and platform Gemini quota persistence remain tracked for `P2-06`.
+- **Tests Implemented:** Real Docker PostgreSQL 16 integration tests (`test_postgres_repositories.py`, `test_postgres_foundation.py`) verifying trusted principal enforcement, `CHECK` constraints, cross-tenant RLS/FK rejection, zero-plaintext Postgres columns, AAD tamper/substitution rejection, DEK rotation + revocation, KMS outage fail-closed behavior, and end-to-end hosted FastAPI workflows across app restarts.
 
 ### Step P2-05: Private Object Storage & Presigned Resume/Export Pipeline
 - **Objective:** Replace local filesystem upload buffers and local PDF/DOCX storage paths with private encrypted object storage (Vercel Blob Private / Cloudflare R2 / S3) using short-lived presigned URLs so uploads >4.5 MB bypass Vercel's `4.5 MB` function payload ceiling.
@@ -149,12 +148,10 @@ Each milestone is gated by strict entry/exit verification criteria and preserves
 - **Tests Required:** Full regression + security boundary check (`X-Owner-ID` rejected, cross-tenant isolation, `413` bypass via presigned upload).
 - **Dependencies / Blockers:** `P2-08`.
 
-### Step P2-10: Optional Phase 1 Encrypted Export -> Hosted Import Bridge
-- **Objective:** Provide an optional one-way migration path for early Phase 1 local users to import their local profile, evidence, and applications into their hosted account via encrypted/validated JSON export.
-- **Components Affected:** New import endpoint (`POST /api/v1/account/import-phase1`) + Next.js upload wizard.
-- **Reused Code:** Pydantic domain schemas (`CandidateProfile`, `EvidenceItem`, `ApplicationRecord`).
-- **New Code:** Versioned schema validator + ID remapper assigning new hosted `candidate_id` (`UUID`) and re-encrypting under the user's hosted KMS DEK.
-- **Security Implications:** Strict schema validation and size bounds (`<4.5 MB` or presigned); rejects any embedded owner IDs (`local-default` rewritten to authenticated `candidate_id`).
-- **Acceptance Criteria:** Valid Phase 1 export populates hosted profile/evidence cleanly without overwriting existing tenants.
-- **Tests Required:** Import validation tests (malformed payloads, oversized files, injected owner IDs ignored).
-- **Dependencies / Blockers:** `P2-08`.
+### Step P2-10: Optional Phase 1 Encrypted Export -> Hosted Import Bridge *(Gated Future Task — Not Active in P2-04)*
+- **Objective:** Provide an explicit, opt-in one-way migration path for early Phase 1 local SQLCipher users to import local candidate data into their hosted account via validated, encrypted export bundles—never via silent automatic SQLite ingestion.
+- **Eligible Data vs. Regenerated State:** Eligible: candidate profiles/versions, evidence records/links, strategy settings, reversible feedback, application workspace drafts/versions/Q&A, interview workspace notes/mock history (all remapped onto newly generated UUIDs and linked to shared Zone A jobs/sources by canonical dedup key or skipped if source URLs are absent). Ineligible/never trusted from import: local `owner_id` (`local-default`), `api_session_token`, local DEKs/passphrases, and raw filesystem paths.
+- **Ownership & Tenant Destination:** Import executes exclusively under an authenticated P2-03 session resolving a server-verified `TrustedTenantPrincipal` and active `tenant_memberships`. Any client-supplied `owner_id` or `tenant_id` in the bundle is ignored/overwritten with `principal.tenant_id`.
+- **Pre-Transfer Encryption & Transport Security:** Exported bundles must be encrypted client-side or uploaded over HTTPS (via short-lived private presigned upload in `P2-05`) and re-encrypted server-side under the destination tenant's active Cloud KMS DEK (`EnvelopeEncryptionService`) before persisting in PostgreSQL.
+- **Idempotency & Interrupted Migrations:** Imports track a `(tenant_id, import_checksum_sha256, status)` ledger row inside transactional batches so duplicate uploads are rejected/no-oped cleanly and partial/failed imports roll back cleanly without leaving orphan rows or plaintext temporary files (`/tmp` files wiped and unlinked in `finally:` blocks).
+- **Dependencies / Blockers:** `P2-05` (private presigned uploads for >4.5 MB bundles), `P2-08` (hosted account lifecycle UI).

@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   DecisionDetailResponse,
   DecisionFeedbackType,
   DecisionListResponse,
+  OpportunityDecisionSummary,
   PursuitClassification,
   RecommendedAction,
 } from "@pursue/contracts";
@@ -17,10 +19,17 @@ import {
   reverseDecisionFeedback,
   submitDecisionFeedback,
 } from "@/lib/api-client";
+import {
+  groupDecisionsForQueue,
+  isDecisionTriagedCompleteOrDismissed,
+} from "@/lib/opportunity-helpers";
 
 interface PrioritizedOpportunitiesPanelProps {
   profileId: string;
   refreshToken: number;
+  isHostedMode?: boolean;
+  compareJobIds?: string[];
+  onToggleCompare?: (jobId: string) => void;
 }
 
 const CLASSIFICATION_LABELS: Record<PursuitClassification, string> = {
@@ -51,18 +60,21 @@ const ACTION_LABELS: Record<RecommendedAction, string> = {
   skip: "Skip",
 };
 
-const QUICK_CONTROLS: { type: DecisionFeedbackType; label: string }[] = [
-  { type: "accept_recommendation", label: "Accept Recommendation" },
-  { type: "save_for_later", label: "Save for Later" },
-  { type: "already_applied", label: "Already Applied" },
-  { type: "dismiss_recommendation", label: "Dismiss" },
-  { type: "useful_recommendation", label: "Useful" },
-  { type: "incorrect_prioritization", label: "Incorrect Priority" },
+const QUICK_CONTROLS: { type: DecisionFeedbackType; label: string; hint: string }[] = [
+  { type: "accept_recommendation", label: "Accept Recommendation", hint: "Confirms action priority" },
+  { type: "save_for_later", label: "Save for Later", hint: "Keeps in queue without urgency" },
+  { type: "already_applied", label: "Already Applied", hint: "Moves to Completed/Applied group" },
+  { type: "dismiss_recommendation", label: "Dismiss", hint: "Moves to Dismissed group" },
+  { type: "useful_recommendation", label: "Useful", hint: "Positive priority calibration" },
+  { type: "incorrect_prioritization", label: "Incorrect Priority", hint: "Flags ranking calibration" },
 ];
 
 export function PrioritizedOpportunitiesPanel({
   profileId,
   refreshToken,
+  isHostedMode = false,
+  compareJobIds = [],
+  onToggleCompare,
 }: PrioritizedOpportunitiesPanelProps) {
   const [classFilter, setClassFilter] = useState<"focused" | PursuitClassification>("focused");
   const [actionFilter, setActionFilter] = useState<"all" | RecommendedAction>("all");
@@ -121,7 +133,7 @@ export function PrioritizedOpportunitiesPanel({
         forceRefresh,
       });
       setBanner(
-        `Updated ${batch.evaluated_count} decision(s) locally (reused ${batch.skipped_fresh_count} fresh).`,
+        `Updated ${batch.evaluated_count} decision(s) (reused ${batch.skipped_fresh_count} fresh).`,
       );
       await loadDecisions();
       if (detail) {
@@ -205,6 +217,7 @@ export function PrioritizedOpportunitiesPanel({
   async function handleReverseFeedback(feedbackId: string, jobId: string) {
     setBusy(true);
     setError(null);
+    setBanner(null);
     try {
       await reverseDecisionFeedback(profileId, feedbackId);
       const loaded = await getDecisionDetail(profileId, jobId);
@@ -223,6 +236,105 @@ export function PrioritizedOpportunitiesPanel({
   }
 
   const counts = data?.classification_counts ?? {};
+  const groupedDecisions = useMemo(
+    () => groupDecisionsForQueue(data?.decisions ?? []),
+    [data?.decisions],
+  );
+
+  function renderDecisionCard(dec: OpportunityDecisionSummary) {
+    const isCompared = compareJobIds.includes(dec.job_id);
+    const triaged = isDecisionTriagedCompleteOrDismissed(dec);
+    const primaryIsPrep =
+      dec.recommended_action === "apply" || dec.recommended_action === "prepare_application";
+
+    return (
+      <article key={dec.decision_id} className="evidence-card">
+        <div className="evidence-card__top">
+          <div>
+            <strong>{dec.job.title}</strong> —{" "}
+            {dec.employer?.canonical_name ?? dec.job.employer_name}
+            <div className="muted">
+              {dec.job.work_arrangement.replaceAll("_", " ")}
+              {dec.job.location ? ` · ${dec.job.location}` : ""} · Vacancy:{" "}
+              {dec.verification.status.replaceAll("_", " ")} (
+              {Math.round(dec.verification.confidence * 100)}%)
+            </div>
+          </div>
+          <div className="opportunity-badges">
+            <span className={`badge ${CLASSIFICATION_BADGE[dec.pursuit_classification]}`}>
+              {CLASSIFICATION_LABELS[dec.pursuit_classification]}
+            </span>
+            <span className={`badge ${triaged ? "badge--neutral" : "badge--info"}`}>
+              {triaged
+                ? "Marked Done / Dismissed"
+                : `Next: ${ACTION_LABELS[dec.recommended_action]}`}
+            </span>
+            <span
+              className="badge badge--neutral"
+              title={dec.result.priority_breakdown.disclaimer}
+            >
+              Priority {dec.priority_score.toFixed(1)}
+            </span>
+            {dec.is_stale && <span className="badge badge--warn">Stale</span>}
+          </div>
+        </div>
+
+        {dec.result.why_it_matters.length > 0 && (
+          <p>
+            <strong>Why in queue:</strong> {dec.result.why_it_matters[0]}
+          </p>
+        )}
+
+        {(dec.result.missing_information.length > 0 ||
+          dec.result.risks_and_uncertainties.length > 0) && (
+          <p className="muted">
+            <strong>Uncertainty:</strong> {dec.result.missing_information.length} missing info
+            item(s) · {dec.result.risks_and_uncertainties.length} risk note(s)
+          </p>
+        )}
+
+        <p className="muted">
+          Sorting components — Alignment:{" "}
+          {dec.result.priority_breakdown.candidate_alignment_score.toFixed(0)}, Quality:{" "}
+          {dec.result.priority_breakdown.opportunity_quality_score.toFixed(0)}, Strategy:{" "}
+          {dec.result.priority_breakdown.candidate_strategy_score.toFixed(0)}, Career Value:{" "}
+          {dec.result.priority_breakdown.career_value_score.toFixed(0)} (not a hiring probability).
+        </p>
+
+        <div className="card__actions">
+          <Link
+            href={`/applications?jobId=${encodeURIComponent(dec.job_id)}`}
+            className={`button ${primaryIsPrep && !triaged ? "" : "button--secondary"}`}
+          >
+            Prepare Application &rarr;
+          </Link>
+          <Link
+            href={`/interviews?jobId=${encodeURIComponent(dec.job_id)}`}
+            className="button button--secondary"
+          >
+            Interview Prep &rarr;
+          </Link>
+          <button
+            type="button"
+            className="button button--secondary"
+            onClick={() => void handleInspect(dec.job_id)}
+          >
+            Inspect Decision &amp; Controls
+          </button>
+          {onToggleCompare && (
+            <button
+              type="button"
+              className={`button button--sm ${isCompared ? "button" : "button--secondary"}`}
+              aria-pressed={isCompared}
+              onClick={() => onToggleCompare(dec.job_id)}
+            >
+              {isCompared ? "Comparing ✓" : "+ Compare"}
+            </button>
+          )}
+        </div>
+      </article>
+    );
+  }
 
   return (
     <div className="stack">
@@ -233,9 +345,10 @@ export function PrioritizedOpportunitiesPanel({
               Prioritized Opportunity Decisions
             </h2>
             <p className="card__subtitle">
-              Synthesizes candidate relevance (Task 7B), employer &amp; vacancy credibility (Task 8),
-              hard constraints, and career value strictly locally into clear next actions. Roles
-              marked <em>Do Not Pursue</em> remain excluded from the default view.
+              Synthesizes candidate relevance, employer &amp; vacancy credibility, hard
+              constraints, and career value{" "}
+              {isHostedMode ? "using your isolated workspace" : "strictly locally"} into grouped
+              next actions. Roles marked <em>Do Not Pursue</em> remain excluded from default focus.
             </p>
           </div>
           <div className="card__actions">
@@ -271,34 +384,36 @@ export function PrioritizedOpportunitiesPanel({
         )}
 
         {data && (
-          <div className="metrics">
-            <div className="metric">
-              <span className="metric__label">High Priority</span>
-              <span className="metric__value">{counts.high_priority ?? 0}</span>
+          <div className="stat-grid">
+            <div className="stat-box">
+              <span className="stat-box__label">High Priority</span>
+              <strong className="stat-box__value">{counts.high_priority ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Strategic</span>
-              <span className="metric__value">{counts.strategic_opportunity ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Strategic</span>
+              <strong className="stat-box__value">{counts.strategic_opportunity ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Worth Exploring</span>
-              <span className="metric__value">{counts.worth_exploring ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Worth Exploring</span>
+              <strong className="stat-box__value">{counts.worth_exploring ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Needs Info / Check</span>
-              <span className="metric__value">{counts.insufficient_information ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Needs Info / Check</span>
+              <strong className="stat-box__value">{counts.insufficient_information ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Excluded (Do Not Pursue)</span>
-              <span className="metric__value">{counts.do_not_pursue ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Excluded (Do Not Pursue)</span>
+              <strong className="stat-box__value">{counts.do_not_pursue ?? 0}</strong>
             </div>
           </div>
         )}
 
-        <div className="filter-bar">
+        <div className="filter-toolbar status-note">
           <div className="tabs" role="tablist" aria-label="Pursuit classification filter">
             <button
               type="button"
+              role="tab"
+              aria-selected={classFilter === "focused"}
               className={`tab ${classFilter === "focused" ? "tab--active" : ""}`}
               onClick={() => setClassFilter("focused")}
             >
@@ -317,6 +432,8 @@ export function PrioritizedOpportunitiesPanel({
               <button
                 key={cls}
                 type="button"
+                role="tab"
+                aria-selected={classFilter === cls}
                 className={`tab ${classFilter === cls ? "tab--active" : ""}`}
                 onClick={() => setClassFilter(cls)}
               >
@@ -324,87 +441,46 @@ export function PrioritizedOpportunitiesPanel({
               </button>
             ))}
           </div>
-          <label className="field">
-            <span className="field__label">Filter by Action</span>
-            <select
-              className="input"
-              value={actionFilter}
-              onChange={(e) => setActionFilter(e.target.value as "all" | RecommendedAction)}
-            >
-              <option value="all">All Actions</option>
-              {(Object.keys(ACTION_LABELS) as RecommendedAction[]).map((act) => (
-                <option key={act} value={act}>
-                  {ACTION_LABELS[act]}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="form-grid">
+            <label className="field">
+              <span className="field__label">Filter by Action</span>
+              <select
+                className="input"
+                value={actionFilter}
+                onChange={(e) => setActionFilter(e.target.value as "all" | RecommendedAction)}
+              >
+                <option value="all">All Actions</option>
+                {(Object.keys(ACTION_LABELS) as RecommendedAction[]).map((act) => (
+                  <option key={act} value={act}>
+                    {ACTION_LABELS[act]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
         </div>
 
-        {loading && <p className="muted">Loading prioritized decisions...</p>}
+        {loading && <p className="muted status-note">Loading prioritized decisions...</p>}
 
         {!loading && data && data.decisions.length === 0 && (
-          <p className="muted">
+          <p className="muted status-note">
             No decisions in this view yet. Click <strong>Update Prioritized Queue</strong> to
             synthesize recommendations from your discovered jobs and strategy.
           </p>
         )}
 
-        {!loading && data && data.decisions.length > 0 && (
-          <div className="stack">
-            {data.decisions.map((dec) => (
-              <article key={dec.decision_id} className="evidence-card">
-                <div className="evidence-card__top">
-                  <div>
-                    <strong>{dec.job.title}</strong> — {dec.job.employer_name}
-                    <div className="muted">
-                      {dec.job.work_arrangement}
-                      {dec.job.location ? ` · ${dec.job.location}` : ""} · Vacancy:{" "}
-                      {dec.verification.status.replaceAll("_", " ")}
-                    </div>
-                  </div>
-                  <div className="opportunity-badges">
-                    <span className={`badge ${CLASSIFICATION_BADGE[dec.pursuit_classification]}`}>
-                      {CLASSIFICATION_LABELS[dec.pursuit_classification]}
-                    </span>
-                    <span className="badge badge--info">
-                      Next: {ACTION_LABELS[dec.recommended_action]}
-                    </span>
-                    <span
-                      className="badge badge--neutral"
-                      title={dec.result.priority_breakdown.disclaimer}
-                    >
-                      Priority {dec.priority_score.toFixed(1)}
-                    </span>
-                    {dec.is_stale && <span className="badge badge--warn">Stale</span>}
-                  </div>
+        {!loading && groupedDecisions.length > 0 && (
+          <div className="stack status-note">
+            {groupedDecisions.map((group) => (
+              <div key={group.id} className="queue-group">
+                <div className="queue-group__header">
+                  <h3 className="queue-group__title">
+                    {group.title} ({group.decisions.length})
+                  </h3>
+                  <span className="muted">{group.description}</span>
                 </div>
-
-                {dec.result.why_it_matters.length > 0 && (
-                  <p>
-                    <strong>Why this matters:</strong> {dec.result.why_it_matters[0]}
-                  </p>
-                )}
-
-                <p className="muted">
-                  Sorting components — Alignment:{" "}
-                  {dec.result.priority_breakdown.candidate_alignment_score.toFixed(0)}, Quality:{" "}
-                  {dec.result.priority_breakdown.opportunity_quality_score.toFixed(0)}, Strategy:{" "}
-                  {dec.result.priority_breakdown.candidate_strategy_score.toFixed(0)}, Career Value:{" "}
-                  {dec.result.priority_breakdown.career_value_score.toFixed(0)} (not a hiring
-                  probability).
-                </p>
-
-                <div className="card__actions">
-                  <button
-                    type="button"
-                    className="button button--secondary"
-                    onClick={() => void handleInspect(dec.job_id)}
-                  >
-                    Inspect Decision &amp; Controls
-                  </button>
-                </div>
-              </article>
+                <div className="stack-tight">{group.decisions.map(renderDecisionCard)}</div>
+              </div>
             ))}
           </div>
         )}
@@ -415,7 +491,8 @@ export function PrioritizedOpportunitiesPanel({
           <div className="card__header">
             <div>
               <h3 id="decision-detail-heading" className="card__title">
-                {detail.decision.job.title} — {detail.decision.job.employer_name}
+                {detail.decision.job.title} —{" "}
+                {detail.decision.employer?.canonical_name ?? detail.decision.job.employer_name}
               </h3>
               <p className="card__subtitle">
                 Profile v{detail.decision.profile_version} · Strategy v
@@ -466,16 +543,16 @@ export function PrioritizedOpportunitiesPanel({
                 ))}
               </ul>
               <p className="muted">{detail.decision.result.priority_breakdown.disclaimer}</p>
-              <div className="metrics">
+              <dl className="metrics">
                 {detail.decision.result.dimensions.map((dim) => (
                   <div key={dim.dimension} className="metric">
-                    <span className="metric__label">{dim.dimension.replaceAll("_", " ")}</span>
-                    <span className="metric__value">
+                    <dt>{dim.dimension.replaceAll("_", " ")}</dt>
+                    <dd>
                       {dim.score.toFixed(0)}/100 ({dim.status})
-                    </span>
+                    </dd>
                   </div>
                 ))}
-              </div>
+              </dl>
             </div>
 
             <div className="subform">
@@ -522,10 +599,12 @@ export function PrioritizedOpportunitiesPanel({
             </div>
 
             <div className="subform">
-              <h4>Candidate Decision Controls &amp; Feedback</h4>
+              <h4>Candidate Decision Controls &amp; Reversible Feedback</h4>
               <p className="muted">
-                Feedback adjusts future prioritization smoothly and reversibly without altering your
-                hard constraints or verified evidence.
+                Feedback adjusts prioritization smoothly or marks an opportunity as applied or
+                dismissed. Every action is <strong>100% reversible</strong> and{" "}
+                <strong>never overrides or weakens Hard Constraints</strong> in your Opportunity
+                Strategy.
               </p>
               <div className="form-grid">
                 <label className="field">
@@ -578,6 +657,7 @@ export function PrioritizedOpportunitiesPanel({
                     key={ctrl.type}
                     type="button"
                     className="button button--secondary"
+                    title={ctrl.hint}
                     disabled={busy}
                     onClick={() => void handleFeedback(detail.decision.job_id, ctrl.type)}
                   >
@@ -610,7 +690,7 @@ export function PrioritizedOpportunitiesPanel({
               )}
 
               {detail.decision.active_feedback.length > 0 && (
-                <div className="stack">
+                <div className="stack status-note">
                   <h5>Active Feedback Controls</h5>
                   {detail.decision.active_feedback.map((fb) => (
                     <div key={fb.feedback_id} className="evidence-card">
@@ -621,7 +701,7 @@ export function PrioritizedOpportunitiesPanel({
                         </span>
                         <button
                           type="button"
-                          className="button button--secondary"
+                          className="button button--secondary button--sm"
                           disabled={busy}
                           onClick={() =>
                             void handleReverseFeedback(fb.feedback_id, detail.decision.job_id)

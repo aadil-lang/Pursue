@@ -137,7 +137,9 @@ class DiscoveryService:
             created_at=now,
             updated_at=now,
         )
-        self._repository.create_source(source)
+        persisted = self._repository.create_source(source)
+        if persisted is not None:
+            source = persisted
         logger.info(
             "Registered job discovery source.",
             extra={
@@ -298,6 +300,7 @@ class DiscoveryService:
         source_id: str,
         owner_id: str,
         trigger_type: CrawlTriggerType = "manual",
+        invoke_callback: bool = True,
     ) -> CrawlRunRecord:
         """Execute a single-source crawl with concurrency bounds and failure isolation."""
         source = self.get_source(source_id=source_id, owner_id=owner_id)
@@ -445,7 +448,7 @@ class DiscoveryService:
             async with self._in_flight_lock:
                 self._in_flight_sources.discard(source.source_id)
 
-        if finished is not None and finished.status == "succeeded":
+        if finished is not None and finished.status == "succeeded" and invoke_callback:
             callback = self._on_crawl_completed
             if callback is not None:
                 try:

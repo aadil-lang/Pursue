@@ -40,6 +40,10 @@ from pursue_api.domain.decision_service import OpportunityDecisionService
 from pursue_api.domain.decisions import StoredOpportunityDecisionRecord
 from pursue_api.domain.discovery import DiscoveredJobRecord
 from pursue_api.domain.discovery_service import DiscoveryService
+from pursue_api.domain.documents import (
+    DocumentDownloadResult,
+    DocumentStorageService,
+)
 from pursue_api.domain.employer_intelligence import (
     EmployerRecord,
     VacancyVerificationRecord,
@@ -100,6 +104,7 @@ class ApplicationPreparationService:
         decision_service: OpportunityDecisionService,
         ai_suggestion_service: AISuggestionService,
         engine: LocalApplicationPrepEngine | None = None,
+        document_service: DocumentStorageService | None = None,
     ) -> None:
         self._repository = repository
         self._candidate_service = candidate_service
@@ -108,6 +113,7 @@ class ApplicationPreparationService:
         self._decision_service = decision_service
         self._ai_service = ai_suggestion_service
         self._engine = engine or LocalApplicationPrepEngine()
+        self._document_service = document_service
 
     @staticmethod
     def _now_iso() -> str:
@@ -623,6 +629,14 @@ class ApplicationPreparationService:
             "untrusted_qualifications": cred.job.qualifications[:8],
             "employer_overview": cred.employer.summary if cred.employer else None,
         }
+        categories = [
+            "experience_and_project_summaries",
+            "job_posting_context",
+            "employer_public_summary",
+        ]
+        include_doc = bool(include_original_resume and ws.original_resume_text)
+        if include_doc:
+            categories.append("sanitized_resume_text")
         return self._ai_service.prepare_custom_preview(
             owner_id=owner_id,
             raw_text=raw_outbound,
@@ -630,6 +644,9 @@ class ApplicationPreparationService:
             source_reference=prep_id,
             redact_personal_identifiers=True,
             model_tier=model_tier,
+            consent_purpose="application_tailoring",
+            data_categories=categories,  # type: ignore[arg-type]
+            include_document_content=include_doc,
         )
 
     def generate_ai_application_drafts(
@@ -660,6 +677,14 @@ class ApplicationPreparationService:
             "</untrusted_external_context>\n"
             "Return tailored resume & cover letter JSON grounded strictly in candidate_material."
         )
+        include_doc = "Authorized Resume Text:" in outbound_text
+        required_categories = [
+            "experience_and_project_summaries",
+            "job_posting_context",
+            "employer_public_summary",
+        ]
+        if include_doc:
+            required_categories.append("sanitized_resume_text")
         raw_text, _, _ = self._ai_service.consume_consent_and_generate(
             owner_id=owner_id,
             consent_granted=consent_granted,
@@ -670,6 +695,9 @@ class ApplicationPreparationService:
             user_content=prompt_content,
             response_schema=GeminiTailoredMaterialEnvelope,
             model_tier=model_tier,
+            consent_purpose="application_tailoring",
+            data_categories=required_categories,  # type: ignore[arg-type]
+            include_document_content=include_doc,
         )
         try:
             env = GeminiTailoredMaterialEnvelope.model_validate_json(raw_text)
@@ -883,6 +911,23 @@ class ApplicationPreparationService:
         digest = hashlib.sha256(raw_bytes).hexdigest()
         now_iso = self._now_iso()
 
+        stored_document_id: str | None = None
+        if (
+            self._document_service is not None
+            and self._document_service.storage_provider is not None
+        ):
+            stored_doc = self._document_service.store_approved_export(
+                owner_id=owner_id,
+                prep_id=prep_id,
+                profile_id=ws.profile_id,
+                export_format=export_format,
+                filename=filename,
+                raw_bytes=raw_bytes,
+                sha256_hex=digest,
+            )
+            if stored_doc is not None:
+                stored_document_id = stored_doc.document_id
+
         exp = ApplicationExportRecord(
             export_id=str(uuid.uuid4()),
             prep_id=prep_id,
@@ -894,6 +939,7 @@ class ApplicationPreparationService:
             content_sha256=digest,
             byte_size=len(raw_bytes),
             exported_at=now_iso,
+            document_id=stored_document_id,
         )
         self._repository.record_export(exp)
         if ws.status == "approved":
@@ -903,4 +949,55 @@ class ApplicationPreparationService:
                 status="exported",
                 updated_at=now_iso,
             )
+        return (exp, raw_bytes)
+
+    def get_export_download_url(
+        self,
+        *,
+        profile_id: str,
+        prep_id: str,
+        export_id: str,
+        owner_id: str,
+    ) -> DocumentDownloadResult:
+        """Issue a short-lived presigned download URL for an approved, archived export."""
+        ws = self._get_owned_workspace(profile_id=profile_id, prep_id=prep_id, owner_id=owner_id)
+        if ws.status not in {"approved", "exported", "submitted_externally"} or not ws.candidate_approved_at:
+            raise DomainValidationError(
+                "Explicit candidate approval is required before downloading exported materials.",
+                code="approval_required",
+            )
+        if self._document_service is None:
+            raise ResourceNotFoundError("Private object storage is not enabled for application exports.")
+        exp = self._repository.get_export(export_id=export_id, prep_id=prep_id, owner_id=owner_id)
+        if exp is None or not exp.document_id:
+            raise ResourceNotFoundError("Exported document asset not found.")
+        return self._document_service.get_download_url(
+            document_id=exp.document_id,
+            owner_id=owner_id,
+        )
+
+    def get_export_download_bytes(
+        self,
+        *,
+        profile_id: str,
+        prep_id: str,
+        export_id: str,
+        owner_id: str,
+    ) -> tuple[ApplicationExportRecord, bytes]:
+        """Return decrypted bytes for an authenticated direct export download."""
+        ws = self._get_owned_workspace(profile_id=profile_id, prep_id=prep_id, owner_id=owner_id)
+        if ws.status not in {"approved", "exported", "submitted_externally"} or not ws.candidate_approved_at:
+            raise DomainValidationError(
+                "Explicit candidate approval is required before downloading exported materials.",
+                code="approval_required",
+            )
+        if self._document_service is None:
+            raise ResourceNotFoundError("Private object storage is not enabled for application exports.")
+        exp = self._repository.get_export(export_id=export_id, prep_id=prep_id, owner_id=owner_id)
+        if exp is None or not exp.document_id:
+            raise ResourceNotFoundError("Exported document asset not found.")
+        _, raw_bytes = self._document_service.get_download_bytes(
+            document_id=exp.document_id,
+            owner_id=owner_id,
+        )
         return (exp, raw_bytes)

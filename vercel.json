@@ -24,5 +24,11 @@
       "source": "/(.*)",
       "destination": { "service": "web" }
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/v1/workflows/cron/tick",
+      "schedule": "0 6 * * *"
+    }
   ]
 }

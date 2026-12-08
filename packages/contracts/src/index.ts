@@ -1227,6 +1227,7 @@ export interface ApplicationExportResponse {
   content_sha256: string;
   byte_size: number;
   exported_at: string;
+  document_id?: string | null;
 }
 
 export interface ApplicationPrepWorkspaceResponse {
@@ -1500,4 +1501,358 @@ export interface LocalSessionStatusResponse {
   owner_partition: string;
   rotated: boolean;
   invalidated: boolean;
+}
+
+export interface TenantMembershipSummary {
+  tenant_id: string;
+  role: string;
+  status: string;
+}
+
+export interface HostedSessionStatusResponse {
+  auth_mode: "hosted_oidc";
+  authenticated: boolean;
+  user_id: string | null;
+  tenant_id: string | null;
+  role: string | null;
+  primary_email: string | null;
+  display_name: string | null;
+  csrf_token: string | null;
+  memberships: TenantMembershipSummary[];
+  idle_expires_at: string | null;
+  absolute_expires_at: string | null;
+  rotated: boolean;
+  switched: boolean;
+}
+
+export interface HostedLogoutResponse {
+  authenticated: boolean;
+  logged_out: boolean;
+}
+
+export type DocumentKind =
+  | "resume_source"
+  | "application_export_pdf"
+  | "application_export_docx"
+  | "application_export_markdown";
+
+export type DocumentUploadState =
+  | "pending_upload"
+  | "uploaded"
+  | "verified"
+  | "processing"
+  | "processed"
+  | "failed"
+  | "expired"
+  | "deleted";
+
+export type ObjectStorageProviderName =
+  | "none"
+  | "local_filesystem"
+  | "s3_compatible";
+
+export interface DocumentStorageCapabilitiesResponse {
+  configured: boolean;
+  presigned_supported: boolean;
+  provider: ObjectStorageProviderName;
+  max_upload_size_bytes: number;
+}
+
+export interface DocumentAssetResponse {
+  document_id: string;
+  profile_id: string | null;
+  prep_id: string | null;
+  document_kind: DocumentKind;
+  upload_state: DocumentUploadState;
+  content_type: string;
+  original_filename: string;
+  expected_size_bytes: number | null;
+  actual_size_bytes: number | null;
+  actual_sha256: string | null;
+  character_count: number | null;
+  page_count: number | null;
+  extraction_status: string | null;
+  warnings: string[];
+  extraction_metadata: ResumeDocumentMetadata | null;
+  error_code: string | null;
+  error_message: string | null;
+  upload_intent_expires_at: string | null;
+  verified_at: string | null;
+  processed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PresignedUploadInstruction {
+  url: string;
+  method: "PUT";
+  headers: Record<string, string>;
+  expires_in_seconds: number;
+  max_size_bytes: number;
+}
+
+export interface DocumentUploadIntentResponse {
+  document: DocumentAssetResponse;
+  upload: PresignedUploadInstruction;
+}
+
+export interface CompleteDocumentUploadResponse {
+  document: DocumentAssetResponse;
+  extraction: ResumeExtractionResponse | null;
+}
+
+export interface DocumentListResponse {
+  documents: DocumentAssetResponse[];
+}
+
+export interface DocumentDownloadUrlResponse {
+  document_id: string;
+  filename: string;
+  content_type: string;
+  download_url: string;
+  method: "GET";
+  headers: Record<string, string>;
+  expires_in_seconds: number;
+}
+
+export interface DocumentCleanupResponse {
+  expired_intents: number;
+  cleaned_staging_objects: number;
+  cleaned_ephemeral_downloads: number;
+  cleaned_deleted_objects: number;
+}
+
+export type ConsentPurpose =
+  | "resume_profile_extraction"
+  | "application_tailoring"
+  | "interview_preparation";
+
+export type PermittedAIOperation =
+  | "extract_resume_suggestions"
+  | "generate_application_drafts"
+  | "generate_interview_practice";
+
+export type ConsentDataCategory =
+  | "sanitized_resume_text"
+  | "target_role_titles"
+  | "verified_profile_highlights"
+  | "experience_and_project_summaries"
+  | "job_posting_context"
+  | "employer_public_summary";
+
+export type ConsentGrantStatus =
+  | "active"
+  | "revoked"
+  | "expired"
+  | "superseded";
+
+export type ConsentAuditEventType =
+  | "granted"
+  | "revoked"
+  | "superseded"
+  | "expired"
+  | "transmission_authorized"
+  | "transmission_blocked";
+
+export type ConsentAuditDecision =
+  | "allowed"
+  | "denied"
+  | "lifecycle_change";
+
+export interface ConsentCategoryOption {
+  category: ConsentDataCategory;
+  label: string;
+  is_default: boolean;
+}
+
+export interface ConsentPurposeCatalogItem {
+  consent_purpose: ConsentPurpose;
+  permitted_operation: PermittedAIOperation;
+  title: string;
+  summary: string;
+  destination: string;
+  allowed_categories: ConsentCategoryOption[];
+  supports_document_content: boolean;
+  requires_document_content: boolean;
+  policy_version: string;
+  sample_disclosure_text: string;
+}
+
+export interface ConsentPolicyCatalogResponse {
+  durable_enforcement_enabled: boolean;
+  policy_version: string;
+  purposes: ConsentPurposeCatalogItem[];
+}
+
+export interface AIConsentGrantResponse {
+  grant_id: string;
+  consent_purpose: ConsentPurpose;
+  permitted_operation: PermittedAIOperation;
+  provider: "gemini";
+  model_tiers: GeminiModelTier[];
+  allowed_model_ids: string[];
+  data_categories: ConsentDataCategory[];
+  include_document_content: boolean;
+  status: ConsentGrantStatus;
+  policy_version: string;
+  disclosure_text: string;
+  disclosure_sha256: string;
+  grant_note: string | null;
+  revocation_reason: string | null;
+  superseded_by_grant_id: string | null;
+  granted_by_actor_id: string | null;
+  revoked_by_actor_id: string | null;
+  created_at: string;
+  effective_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  superseded_at: string | null;
+  updated_at: string;
+}
+
+export interface ConsentGrantListResponse {
+  durable_enforcement_enabled: boolean;
+  grants: AIConsentGrantResponse[];
+}
+
+export interface GrantConsentResponse {
+  grant: AIConsentGrantResponse;
+  superseded_grant: AIConsentGrantResponse | null;
+}
+
+export interface AIConsentEventResponse {
+  event_id: string;
+  grant_id: string | null;
+  consent_purpose: ConsentPurpose;
+  permitted_operation: string;
+  event_type: ConsentAuditEventType;
+  provider: string;
+  model_tier: string | null;
+  model_id: string | null;
+  data_categories: string[];
+  include_document_content: boolean;
+  decision: ConsentAuditDecision;
+  reason_code: string | null;
+  actor_id: string | null;
+  request_id: string | null;
+  policy_version: string | null;
+  created_at: string;
+}
+
+export interface ConsentEventListResponse {
+  events: AIConsentEventResponse[];
+}
+
+export interface ConsentCheckResponse {
+  satisfied: boolean;
+  mode_enforced: boolean;
+  durable_enforcement_enabled: boolean;
+  consent_purpose: ConsentPurpose;
+  permitted_operation: PermittedAIOperation;
+  provider: "gemini";
+  reason_code: string | null;
+  reason_message: string | null;
+  missing_categories: ConsentDataCategory[];
+  active_grant: AIConsentGrantResponse | null;
+}
+
+export type WorkflowKind =
+  | "discovery_crawl_pipeline"
+  | "post_discovery_pipeline"
+  | "action_queue_refresh"
+  | "opportunity_refresh"
+  | "scheduled_discovery_tick"
+  | "account_deletion"
+  | "maintenance_cleanup";
+
+export type WorkflowTriggerType = "manual" | "scheduled" | "cron" | "system_recovery";
+
+export type WorkflowStatus =
+  | "pending"
+  | "running"
+  | "retrying"
+  | "completed"
+  | "failed"
+  | "dead_lettered"
+  | "cancelled";
+
+export type WorkflowStepStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "skipped"
+  | "failed"
+  | "cancelled";
+
+export interface WorkflowStepResponse {
+  step_id: string;
+  workflow_id: string;
+  step_name: string;
+  step_order: number;
+  status: WorkflowStepStatus;
+  attempt_count: number;
+  last_error_category: string | null;
+  last_error_message: string | null;
+  output_summary: Record<string, unknown>;
+  started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+}
+
+export interface WorkflowRunResponse {
+  workflow_id: string;
+  owner_id: string;
+  profile_id: string | null;
+  workflow_kind: WorkflowKind;
+  idempotency_key: string;
+  trigger_type: WorkflowTriggerType;
+  status: WorkflowStatus;
+  current_step: string | null;
+  attempt_count: number;
+  max_attempts: number;
+  next_retry_at: string | null;
+  lease_expires_at: string | null;
+  heartbeat_at: string | null;
+  last_error_category: string | null;
+  last_error_message: string | null;
+  input_refs: Record<string, unknown>;
+  result_summary: Record<string, unknown>;
+  cancel_requested: boolean;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+  steps: WorkflowStepResponse[];
+  deduplicated: boolean;
+}
+
+export interface WorkflowListResponse {
+  workflows: WorkflowRunResponse[];
+}
+
+export interface EnqueueDiscoveryWorkflowRequest {
+  source_id: string;
+  idempotency_key?: string | null;
+  execute_now?: boolean;
+}
+
+export interface AccountDeleteRequest {
+  confirmation: string;
+}
+
+export interface AccountDeletionStatusResponse {
+  deletion_id: string;
+  status: string;
+  workflow_id: string | null;
+  keys_revoked_count: number;
+  objects_deleted_count: number;
+  pending_objects_count: number;
+  records_purged: boolean;
+  last_error_category: string | null;
+  last_error_message: string | null;
+  requested_at: string;
+  completed_at: string | null;
+  updated_at: string;
+  backup_retention_disclosure: string;
+  shared_catalog_preserved: boolean;
 }

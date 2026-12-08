@@ -222,10 +222,42 @@ async def delete_source(
     summary="Trigger an authorized manual crawl for a registered source",
 )
 async def trigger_manual_crawl(
+    request: Request,
     source_id: str,
     owner_id: str = Depends(get_owner_id),
     service: DiscoveryService = Depends(get_discovery_service),
 ) -> CrawlRunResponseSchema:
+    if getattr(request.app.state, "durable_workflows_enabled", False):
+        import uuid as _uuid
+
+        engine = request.app.state.workflow_engine
+        idem_header = (request.headers.get("Idempotency-Key") or "").strip()
+        idem_key = idem_header[:255] if idem_header else f"manual_crawl:{source_id}:{_uuid.uuid4()}"
+        wf = engine.enqueue(
+            owner_id=owner_id,
+            profile_id=None,
+            workflow_kind="discovery_crawl_pipeline",
+            idempotency_key=idem_key,
+            trigger_type="manual",
+            input_refs={"source_id": source_id, "trigger_type": "manual"},
+        )
+        if wf.status in ("pending", "retrying"):
+            exec_res = await engine.process_workflow_by_id(
+                workflow_id=wf.workflow_id, owner_id=owner_id
+            )
+            wf = exec_res.workflow or wf
+        crawl_run_id = wf.input_refs.get("crawl_run_id") or wf.result_summary.get(
+            "discovery_crawl", {}
+        ).get("crawl_run_id")
+        runs = service.list_crawl_runs(source_id=source_id, owner_id=owner_id, limit=10)
+        matched = (
+            next((r for r in runs if r.run_id == crawl_run_id), None)
+            if crawl_run_id
+            else (runs[0] if runs else None)
+        )
+        if matched is not None:
+            return _to_run_schema(matched)
+
     run = await service.crawl_source(
         source_id=source_id,
         owner_id=owner_id,

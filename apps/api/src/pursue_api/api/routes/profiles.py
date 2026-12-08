@@ -17,6 +17,8 @@ from pursue_api.api.schemas.profiles import (
     ReviewEvidenceRequest,
     UpdateCandidateProfileRequest,
 )
+from pursue_api.core.exceptions import InvalidTenantPrincipalError
+from pursue_api.core.principal import TrustedTenantPrincipal
 from pursue_api.domain.candidate import (
     CandidateProfileRecord,
     CandidateProfileService,
@@ -40,15 +42,37 @@ def get_career_coordinator(request: Request) -> CareerCoordinator:
     return request.app.state.career_coordinator
 
 
-def get_owner_id(
-    x_owner_id: str = Header(default="local-default", min_length=1, max_length=128)
-) -> str:
-    """Resolve the client-supplied logical partition key (`X-Owner-ID`).
+def get_current_principal(request: Request) -> TrustedTenantPrincipal:
+    """Resolve the server-verified TrustedTenantPrincipal populated by hosted auth middleware.
 
-    Note: This header is a local logical partitioning mechanism only and is NOT
-    authentication or a multi-user security boundary.
+    Never reads client-supplied `X-Owner-ID` or query/body tenant identifiers.
     """
-    cleaned = x_owner_id.strip()
+    principal = getattr(request.state, "tenant_principal", None)
+    if (
+        not isinstance(principal, TrustedTenantPrincipal)
+        or not principal.issued_by_trusted_boundary
+    ):
+        raise InvalidTenantPrincipalError(
+            "Valid server-verified hosted tenant principal is required."
+        )
+    return principal
+
+
+def get_owner_id(
+    request: Request,
+    x_owner_id: str | None = Header(default=None, alias="X-Owner-ID", max_length=128),
+) -> str:
+    """Resolve active tenant/owner identity for the current runtime mode.
+
+    - In `hosted_postgres` mode: ignores `X-Owner-ID` completely and returns the
+      verified `TrustedTenantPrincipal.tenant_id`.
+    - In Phase 1 `local` / `vercel_staging` modes: preserves local `X-Owner-ID`
+      logical partition header behavior.
+    """
+    settings = getattr(request.app.state, "settings", None)
+    if settings is not None and settings.runtime_mode == "hosted_postgres":
+        return str(get_current_principal(request).tenant_id)
+    cleaned = (x_owner_id or "local-default").strip()
     return cleaned if cleaned else "local-default"
 
 

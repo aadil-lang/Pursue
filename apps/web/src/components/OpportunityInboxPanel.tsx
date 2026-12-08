@@ -1,32 +1,52 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
+  DecisionDetailResponse,
+  DecisionListResponse,
   EvaluatedOpportunityResponse,
   FeedbackType,
   JobCredibilityResponse,
   OpportunityCategory,
   OpportunityListResponse,
+  PursuitClassification,
   VacancyVerificationStatus,
+  WorkArrangement,
 } from "@pursue/contracts";
 import {
   ApiClientError,
   evaluateOpportunitiesBatch,
+  getDecisionDetail,
   getJobCredibility,
   getOpportunityDetail,
   listOpportunities,
+  listPrioritizedDecisions,
   recordOpportunityFeedback,
   researchEmployer,
   reverseOpportunityFeedback,
   verifyJobVacancy,
 } from "@/lib/api-client";
+import {
+  DEFAULT_INBOX_FILTERS,
+  extractAvailableFilterOptions,
+  filterAndSortInbox,
+  hydrateInboxWithDecisions,
+  type ClassificationFilterMode,
+  type ExperienceFilterMode,
+  type FreshnessFilterMode,
+  type InboxFilterState,
+  type InboxSortKey,
+  type VerificationFilterMode,
+} from "@/lib/opportunity-helpers";
 
 interface OpportunityInboxPanelProps {
   profileId: string;
   refreshToken: number;
+  isHostedMode?: boolean;
+  compareJobIds?: string[];
+  onToggleCompare?: (jobId: string) => void;
 }
-
-type CategoryFilter = "recommended" | OpportunityCategory;
 
 const CATEGORY_LABELS: Record<OpportunityCategory, string> = {
   strong_match: "Strong Match",
@@ -44,6 +64,15 @@ const CATEGORY_BADGE_CLASS: Record<OpportunityCategory, string> = {
   not_suitable: "badge--err",
 };
 
+const CLASSIFICATION_BADGE_CLASS: Record<PursuitClassification, string> = {
+  high_priority: "badge--ok",
+  strategic_opportunity: "badge--info",
+  worth_exploring: "badge--info",
+  insufficient_information: "badge--warn",
+  low_priority: "badge--neutral",
+  do_not_pursue: "badge--err",
+};
+
 const VERIFICATION_BADGE_CLASS: Record<VacancyVerificationStatus, string> = {
   verified: "badge--ok",
   likely_valid: "badge--info",
@@ -53,22 +82,29 @@ const VERIFICATION_BADGE_CLASS: Record<VacancyVerificationStatus, string> = {
   conflicting_information: "badge--err",
 };
 
-const FEEDBACK_ACTIONS: { type: FeedbackType; label: string }[] = [
-  { type: "relevant", label: "Relevant" },
-  { type: "save_for_later", label: "Save for Later" },
-  { type: "already_applied", label: "Already Applied" },
-  { type: "not_interested", label: "Not Interested" },
-  { type: "not_relevant", label: "Not Relevant" },
-  { type: "incorrectly_matched", label: "Incorrectly Matched" },
+const FEEDBACK_ACTIONS: { type: FeedbackType; label: string; hint: string }[] = [
+  { type: "relevant", label: "Relevant (+)", hint: "Signals positive fit" },
+  { type: "save_for_later", label: "Save for Later", hint: "Bookmarks role cleanly" },
+  { type: "already_applied", label: "Already Applied", hint: "Marks application submitted" },
+  { type: "not_interested", label: "Not Interested (-)", hint: "Lowers ranking softly" },
+  { type: "not_relevant", label: "Not Relevant (-)", hint: "Signals weak alignment" },
+  { type: "incorrectly_matched", label: "Incorrectly Matched", hint: "Flags mismatch" },
 ];
 
 export function OpportunityInboxPanel({
   profileId,
   refreshToken,
+  isHostedMode = false,
+  compareJobIds = [],
+  onToggleCompare,
 }: OpportunityInboxPanelProps) {
-  const [filter, setFilter] = useState<CategoryFilter>("recommended");
+  const [filters, setFilters] = useState<InboxFilterState>(DEFAULT_INBOX_FILTERS);
+  const [sortBy, setSortBy] = useState<InboxSortKey>("priority_desc");
+
   const [data, setData] = useState<OpportunityListResponse | null>(null);
+  const [decisions, setDecisions] = useState<DecisionListResponse | null>(null);
   const [selected, setSelected] = useState<EvaluatedOpportunityResponse | null>(null);
+  const [selectedDecision, setSelectedDecision] = useState<DecisionDetailResponse | null>(null);
   const [credibility, setCredibility] = useState<JobCredibilityResponse | null>(null);
   const [credibilityBusy, setCredibilityBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -79,21 +115,18 @@ export function OpportunityInboxPanel({
   const [banner, setBanner] = useState<string | null>(null);
 
   const loadOpportunities = useCallback(
-    async (activeFilter: CategoryFilter, signal?: AbortSignal) => {
+    async (signal?: AbortSignal) => {
       setLoading(true);
       setError(null);
       try {
-        const res = await listOpportunities(
-          profileId,
-          activeFilter === "recommended"
-            ? { includeUnsuitable: false }
-            : {
-                category: activeFilter,
-                includeUnsuitable: activeFilter === "not_suitable",
-              },
-          signal,
-        );
-        setData(res);
+        const [oppRes, decRes] = await Promise.all([
+          listOpportunities(profileId, { includeUnsuitable: true }, signal),
+          listPrioritizedDecisions(profileId, { includeDoNotPursue: true }, signal).catch(
+            () => null,
+          ),
+        ]);
+        setData(oppRes);
+        setDecisions(decRes);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
         setError(
@@ -110,9 +143,9 @@ export function OpportunityInboxPanel({
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadOpportunities(filter, controller.signal);
+    void loadOpportunities(controller.signal);
     return () => controller.abort();
-  }, [filter, loadOpportunities, refreshToken]);
+  }, [loadOpportunities, refreshToken]);
 
   async function handleEvaluate(staleOnly: boolean) {
     setEvaluating(true);
@@ -121,13 +154,17 @@ export function OpportunityInboxPanel({
     try {
       const summary = await evaluateOpportunitiesBatch(profileId, { staleOnly });
       setBanner(
-        `Evaluated ${summary.evaluated_count} job(s) locally (skipped ${summary.skipped_fresh_count} fresh) using Strategy v${summary.strategy_version}.`,
+        `Evaluated ${summary.evaluated_count} job(s) (skipped ${summary.skipped_fresh_count} fresh) using Strategy v${summary.strategy_version}.`,
       );
-      await loadOpportunities(filter);
+      await loadOpportunities();
       if (selected) {
         try {
-          const refreshed = await getOpportunityDetail(profileId, selected.job_id);
+          const [refreshed, refDec] = await Promise.all([
+            getOpportunityDetail(profileId, selected.job_id),
+            getDecisionDetail(profileId, selected.job_id).catch(() => null),
+          ]);
           setSelected(refreshed);
+          setSelectedDecision(refDec);
         } catch {
           // Ignore if detail no longer available
         }
@@ -136,7 +173,7 @@ export function OpportunityInboxPanel({
       setError(
         err instanceof ApiClientError
           ? `${err.message} (${err.code})`
-          : "Failed to run local job evaluation.",
+          : "Failed to run job evaluation.",
       );
     } finally {
       setEvaluating(false);
@@ -146,13 +183,16 @@ export function OpportunityInboxPanel({
   async function handleInspect(jobId: string) {
     setError(null);
     setCredibility(null);
+    setSelectedDecision(null);
     try {
-      const [detail, cred] = await Promise.all([
+      const [detail, cred, decDetail] = await Promise.all([
         getOpportunityDetail(profileId, jobId),
         getJobCredibility(jobId).catch(() => null),
+        getDecisionDetail(profileId, jobId).catch(() => null),
       ]);
       setSelected(detail);
       setCredibility(cred);
+      setSelectedDecision(decDetail);
     } catch (err) {
       setError(
         err instanceof ApiClientError
@@ -171,6 +211,7 @@ export function OpportunityInboxPanel({
       setBanner(
         `Vacancy verification status updated: ${updated.latest_verification.status.replaceAll("_", " ")}.`,
       );
+      await loadOpportunities();
     } catch (err) {
       setError(
         err instanceof ApiClientError
@@ -190,6 +231,7 @@ export function OpportunityInboxPanel({
       const cred = await getJobCredibility(jobId);
       setCredibility(cred);
       setBanner("Refreshed public employer intelligence from permitted sources.");
+      await loadOpportunities();
     } catch (err) {
       setError(
         err instanceof ApiClientError
@@ -215,7 +257,7 @@ export function OpportunityInboxPanel({
       setBanner(
         `Recorded reversible feedback '${feedbackType.replaceAll("_", " ")}' for ${res.opportunity.job.title}.`,
       );
-      await loadOpportunities(filter);
+      await loadOpportunities();
     } catch (err) {
       setError(
         err instanceof ApiClientError
@@ -234,8 +276,8 @@ export function OpportunityInboxPanel({
     try {
       const res = await reverseOpportunityFeedback(profileId, feedbackId);
       setSelected(res.opportunity);
-      setBanner("Reversed feedback and recalculated ranking locally.");
-      await loadOpportunities(filter);
+      setBanner("Reversed feedback and recalculated ranking.");
+      await loadOpportunities();
     } catch (err) {
       setError(
         err instanceof ApiClientError
@@ -247,7 +289,29 @@ export function OpportunityInboxPanel({
     }
   }
 
+  const hydratedItems = useMemo(
+    () => hydrateInboxWithDecisions(data?.opportunities ?? [], decisions),
+    [data?.opportunities, decisions],
+  );
+  const availableOptions = useMemo(
+    () => extractAvailableFilterOptions(data?.opportunities ?? []),
+    [data?.opportunities],
+  );
+  const visibleItems = useMemo(
+    () => filterAndSortInbox(hydratedItems, filters, sortBy),
+    [filters, hydratedItems, sortBy],
+  );
+
   const counts = data?.category_counts ?? {};
+  const hasActiveFilter =
+    filters.query !== "" ||
+    filters.classification !== "all" ||
+    filters.workArrangement !== "all" ||
+    filters.location !== "all" ||
+    filters.employmentType !== "all" ||
+    filters.experience !== "all" ||
+    filters.verification !== "all" ||
+    filters.freshness !== "all";
 
   return (
     <div className="stack">
@@ -258,9 +322,10 @@ export function OpportunityInboxPanel({
               Candidate-Aware Opportunity Inbox
             </h2>
             <p className="card__subtitle">
-              All evaluations execute strictly locally using your encrypted profile evidence,
-              Opportunity Strategy, and discovered job records. Unsuitable roles stay separated from
-              the recommended feed.
+              {isHostedMode
+                ? "Deterministic evaluations run inside your isolated workspace using encrypted profile evidence, Opportunity Strategy, and shared job records."
+                : "Deterministic evaluations execute strictly locally using your encrypted profile evidence, Opportunity Strategy, and discovered job records."}{" "}
+              Unsuitable roles stay separated unless explicitly requested.
             </p>
           </div>
           <div className="card__actions">
@@ -270,7 +335,7 @@ export function OpportunityInboxPanel({
               onClick={() => void handleEvaluate(false)}
               disabled={evaluating}
             >
-              {evaluating ? "Evaluating Locally..." : "Evaluate All Jobs"}
+              {evaluating ? "Evaluating..." : "Evaluate All Jobs"}
             </button>
             {data && data.stale_count > 0 && (
               <button
@@ -298,35 +363,38 @@ export function OpportunityInboxPanel({
         )}
 
         {data && (
-          <div className="metrics">
-            <div className="metric">
-              <span className="metric__label">Strong Matches</span>
-              <span className="metric__value">{counts.strong_match ?? 0}</span>
+          <div className="stat-grid">
+            <div className="stat-box">
+              <span className="stat-box__label">Strong Matches</span>
+              <strong className="stat-box__value">{counts.strong_match ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Adjacent</span>
-              <span className="metric__value">{counts.adjacent_opportunity ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Adjacent</span>
+              <strong className="stat-box__value">{counts.adjacent_opportunity ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Flexible</span>
-              <span className="metric__value">{counts.flexible_opportunity ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Flexible</span>
+              <strong className="stat-box__value">{counts.flexible_opportunity ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Stretch</span>
-              <span className="metric__value">{counts.stretch_opportunity ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Stretch</span>
+              <strong className="stat-box__value">{counts.stretch_opportunity ?? 0}</strong>
             </div>
-            <div className="metric">
-              <span className="metric__label">Separated Unsuitable</span>
-              <span className="metric__value">{counts.not_suitable ?? 0}</span>
+            <div className="stat-box">
+              <span className="stat-box__label">Separated Unsuitable</span>
+              <strong className="stat-box__value">{counts.not_suitable ?? 0}</strong>
             </div>
           </div>
         )}
 
-        <div className="tabs" role="tablist" aria-label="Opportunity category filter">
+        {/* Primary Relevance Category Strip */}
+        <div className="tabs status-note" role="tablist" aria-label="Opportunity category filter">
           <button
             type="button"
-            className={`tab ${filter === "recommended" ? "tab--active" : ""}`}
-            onClick={() => setFilter("recommended")}
+            role="tab"
+            aria-selected={filters.category === "recommended"}
+            className={`tab ${filters.category === "recommended" ? "tab--active" : ""}`}
+            onClick={() => setFilters((prev) => ({ ...prev, category: "recommended" }))}
           >
             Recommended Feed
           </button>
@@ -342,87 +410,361 @@ export function OpportunityInboxPanel({
             <button
               key={cat}
               type="button"
-              className={`tab ${filter === cat ? "tab--active" : ""}`}
-              onClick={() => setFilter(cat)}
+              role="tab"
+              aria-selected={filters.category === cat}
+              className={`tab ${filters.category === cat ? "tab--active" : ""}`}
+              onClick={() => setFilters((prev) => ({ ...prev, category: cat }))}
             >
               {CATEGORY_LABELS[cat]} ({counts[cat] ?? 0})
             </button>
           ))}
         </div>
 
-        {loading && <p className="muted">Loading local evaluations...</p>}
+        {/* Multi-Dimensional Search, Filter & Sort Controls (Real Contract Fields Only) */}
+        <div className="inbox-filters status-note" role="search" aria-label="Filter and sort opportunities">
+          <label className="field">
+            <span className="field__label">Search Roles, Employers &amp; Skills</span>
+            <input
+              type="search"
+              className="input"
+              value={filters.query}
+              onChange={(e) => setFilters((prev) => ({ ...prev, query: e.target.value }))}
+              placeholder="Title, employer, skill, location..."
+            />
+          </label>
 
-        {!loading && data && data.opportunities.length === 0 && (
-          <p className="muted">
-            No opportunities in this view yet. Run discovery to ingest jobs or click{" "}
-            <strong>Evaluate All Jobs</strong> to evaluate discovered listings.
+          <label className="field">
+            <span className="field__label">Decision Classification</span>
+            <select
+              className="input"
+              value={filters.classification}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  classification: e.target.value as ClassificationFilterMode,
+                }))
+              }
+            >
+              <option value="all">All Decisions</option>
+              <option value="high_priority">High Priority</option>
+              <option value="strategic_opportunity">Strategic Opportunity</option>
+              <option value="worth_exploring">Worth Exploring</option>
+              <option value="insufficient_information">Insufficient Info</option>
+              <option value="low_priority">Low Priority</option>
+              <option value="do_not_pursue">Do Not Pursue</option>
+              <option value="not_decided">Not Prioritized Yet</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field__label">Work Arrangement</span>
+            <select
+              className="input"
+              value={filters.workArrangement}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  workArrangement: e.target.value as "all" | WorkArrangement,
+                }))
+              }
+            >
+              <option value="all">All Arrangements</option>
+              <option value="remote">Remote</option>
+              <option value="hybrid">Hybrid</option>
+              <option value="onsite">Onsite</option>
+              <option value="unknown">Unknown / Unspecified</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field__label">Location</span>
+            <select
+              className="input"
+              value={filters.location}
+              onChange={(e) => setFilters((prev) => ({ ...prev, location: e.target.value }))}
+            >
+              <option value="all">All Locations</option>
+              {availableOptions.locations.map((loc) => (
+                <option key={loc} value={loc}>
+                  {loc}
+                </option>
+              ))}
+              {availableOptions.hasUnspecifiedLocation && (
+                <option value="__unspecified__">Location Not Listed</option>
+              )}
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field__label">Employment Type</span>
+            <select
+              className="input"
+              value={filters.employmentType}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, employmentType: e.target.value }))
+              }
+            >
+              <option value="all">All Types</option>
+              {availableOptions.employmentTypes.map((et) => (
+                <option key={et} value={et}>
+                  {et.replaceAll("_", " ")}
+                </option>
+              ))}
+              {availableOptions.hasUnspecifiedEmploymentType && (
+                <option value="__unspecified__">Not Specified</option>
+              )}
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field__label">Experience Requirement</span>
+            <select
+              className="input"
+              value={filters.experience}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  experience: e.target.value as ExperienceFilterMode,
+                }))
+              }
+            >
+              <option value="all">All Listings</option>
+              <option value="specified">Experience Explicitly Stated</option>
+              <option value="unspecified">Experience Not Specified</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field__label">Vacancy Verification</span>
+            <select
+              className="input"
+              value={filters.verification}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  verification: e.target.value as VerificationFilterMode,
+                }))
+              }
+            >
+              <option value="all">All Verification States</option>
+              <option value="verified">Verified</option>
+              <option value="likely_valid">Likely Valid</option>
+              <option value="unverified">Unverified</option>
+              <option value="stale">Stale Verification</option>
+              <option value="expired">Expired</option>
+              <option value="conflicting_information">Conflicting Information</option>
+              <option value="not_verified">Not Evaluated Yet</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field__label">Freshness &amp; Listing State</span>
+            <select
+              className="input"
+              value={filters.freshness}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  freshness: e.target.value as FreshnessFilterMode,
+                }))
+              }
+            >
+              <option value="all">All States</option>
+              <option value="fresh">Fresh Evaluations Only</option>
+              <option value="stale">Stale Evaluations Only</option>
+              <option value="active">Listing Active</option>
+              <option value="updated">Listing Updated</option>
+              <option value="reposted">Listing Reposted</option>
+              <option value="expired">Listing Expired</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field__label">Sort Order</span>
+            <select
+              className="input"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as InboxSortKey)}
+            >
+              <option value="priority_desc">Priority Score (Highest)</option>
+              <option value="relevance_desc">Relevance Fit (Highest)</option>
+              <option value="recent_desc">Most Recently Published / Seen</option>
+              <option value="verified_desc">Most Recently Verified</option>
+              <option value="title_asc">Role Title (A–Z)</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="inbox-results-bar status-note">
+          <span className="muted">
+            Showing <strong>{visibleItems.length}</strong> of{" "}
+            <strong>{hydratedItems.length}</strong> evaluated{" "}
+            {hydratedItems.length === 1 ? "opportunity" : "opportunities"}
+          </span>
+          {hasActiveFilter && (
+            <button
+              type="button"
+              className="button button--secondary button--sm"
+              onClick={() => setFilters(DEFAULT_INBOX_FILTERS)}
+            >
+              Reset Filters
+            </button>
+          )}
+        </div>
+
+        {loading && <p className="muted status-note">Loading evaluations...</p>}
+
+        {!loading && data && hydratedItems.length === 0 && (
+          <p className="muted status-note">
+            No opportunities evaluated yet. Add sources in{" "}
+            <strong>Discovery Sources</strong> and click <strong>Evaluate All Jobs</strong>.
           </p>
         )}
 
-        {!loading && data && data.opportunities.length > 0 && (
-          <div className="stack">
-            {data.opportunities.map((opp) => (
-              <article key={opp.evaluation_id} className="evidence-card">
-                <div className="evidence-card__top">
-                  <div>
-                    <strong>{opp.job.title}</strong> — {opp.job.employer_name}
-                    <div className="muted">
-                      {opp.job.work_arrangement}
-                      {opp.job.location ? ` · ${opp.job.location}` : ""}
-                      {opp.job.compensation?.summary
-                        ? ` · ${opp.job.compensation.summary}`
-                        : ""}
+        {!loading && hydratedItems.length > 0 && visibleItems.length === 0 && (
+          <div className="warning-box status-note">
+            <p className="warning-box__title">No opportunities match your active filters</p>
+            <p className="muted">
+              Try clearing search keywords or relaxing verification, arrangement, or classification
+              filters.
+            </p>
+          </div>
+        )}
+
+        {!loading && visibleItems.length > 0 && (
+          <div className="stack status-note">
+            {visibleItems.map(({ opportunity: opp, decision }) => {
+              const isCompared = compareJobIds.includes(opp.job_id);
+              const uncertaintyCount =
+                opp.result.missing_required_qualifications.length +
+                opp.result.unverified_or_uncertain_requirements.length;
+              const aiEvidenceCount = opp.result.supporting_evidence.filter(
+                (ev) => ev.source_type === "ai_inferred",
+              ).length;
+
+              return (
+                <article key={opp.evaluation_id} className="evidence-card">
+                  <div className="evidence-card__top">
+                    <div>
+                      <strong>{opp.job.title}</strong> —{" "}
+                      {decision?.employer?.canonical_name ?? opp.job.employer_name}
+                      {decision?.employer &&
+                        decision.employer.employer_kind !== "direct_employer" && (
+                          <span className="muted">
+                            {" "}
+                            ({decision.employer.employer_kind.replaceAll("_", " ")})
+                          </span>
+                        )}
+                      <div className="muted">
+                        {opp.job.work_arrangement.replaceAll("_", " ")}
+                        {opp.job.location ? ` · ${opp.job.location}` : " · Location unspecified"}
+                        {opp.job.employment_type
+                          ? ` · ${opp.job.employment_type.replaceAll("_", " ")}`
+                          : ""}
+                        {opp.job.experience_requirements
+                          ? ` · Exp: ${opp.job.experience_requirements}`
+                          : " · Exp unspecified"}
+                        {opp.job.compensation?.summary ? ` · ${opp.job.compensation.summary}` : ""}
+                        {` · Source: ${opp.job.source_kind}`}
+                      </div>
+                    </div>
+
+                    <div className="opportunity-badges">
+                      <span className={`badge ${CATEGORY_BADGE_CLASS[opp.category]}`}>
+                        {CATEGORY_LABELS[opp.category]} ({opp.composite_score.toFixed(1)})
+                      </span>
+                      {decision && (
+                        <span
+                          className={`badge ${CLASSIFICATION_BADGE_CLASS[decision.pursuit_classification]}`}
+                        >
+                          {decision.pursuit_classification.replaceAll("_", " ")}
+                        </span>
+                      )}
+                      {decision && (
+                        <span
+                          className={`badge ${VERIFICATION_BADGE_CLASS[decision.verification.status]}`}
+                        >
+                          Vacancy: {decision.verification.status.replaceAll("_", " ")}
+                        </span>
+                      )}
+                      {opp.job.status !== "active" && (
+                        <span className="badge badge--warn">Listing {opp.job.status}</span>
+                      )}
+                      {(opp.is_stale || decision?.is_stale) && (
+                        <span className="badge badge--warn">Eval Stale</span>
+                      )}
                     </div>
                   </div>
-                  <div className="opportunity-badges">
-                    <span className={`badge ${CATEGORY_BADGE_CLASS[opp.category]}`}>
-                      {CATEGORY_LABELS[opp.category]}
-                    </span>
-                    <span className="badge badge--neutral">
-                      Score {opp.composite_score.toFixed(1)}
-                    </span>
-                    {opp.is_stale && (
-                      <span className="badge badge--warn">Stale</span>
+
+                  <p className="muted">{opp.result.category_rationale}</p>
+
+                  {opp.result.why_it_matches.length > 0 && (
+                    <p>
+                      <strong>Alignment signals:</strong>{" "}
+                      {opp.result.why_it_matches.slice(0, 2).join(" · ")}
+                    </p>
+                  )}
+
+                  {(uncertaintyCount > 0 || opp.result.hard_constraint_failures.length > 0) && (
+                    <p className="muted">
+                      <strong>Gaps &amp; uncertainty:</strong>{" "}
+                      {opp.result.hard_constraint_failures.length > 0
+                        ? `${opp.result.hard_constraint_failures.length} hard-constraint failure(s) · `
+                        : ""}
+                      {opp.result.missing_required_qualifications.length} missing required ·{" "}
+                      {opp.result.unverified_or_uncertain_requirements.length} unverified/uncertain
+                      {aiEvidenceCount > 0
+                        ? ` · ${aiEvidenceCount} AI-inferred evidence ref(s)`
+                        : ""}
+                    </p>
+                  )}
+
+                  {opp.active_feedback.length > 0 && (
+                    <div className="opportunity-badges">
+                      {opp.active_feedback.map((fb) => (
+                        <span key={fb.feedback_id} className="badge badge--info">
+                          Feedback: {fb.feedback_type.replaceAll("_", " ")}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="card__actions">
+                    <button
+                      type="button"
+                      className="button button--secondary"
+                      onClick={() => void handleInspect(opp.job_id)}
+                    >
+                      Inspect Reasoning &amp; Verification
+                    </button>
+                    {onToggleCompare && (
+                      <button
+                        type="button"
+                        className={`button button--sm ${
+                          isCompared ? "button" : "button--secondary"
+                        }`}
+                        aria-pressed={isCompared}
+                        onClick={() => onToggleCompare(opp.job_id)}
+                      >
+                        {isCompared ? "Comparing ✓" : "+ Compare"}
+                      </button>
                     )}
+                    <Link
+                      href={`/applications?jobId=${encodeURIComponent(opp.job_id)}`}
+                      className="button button--secondary"
+                    >
+                      Prepare Application &rarr;
+                    </Link>
+                    <Link
+                      href={`/interviews?jobId=${encodeURIComponent(opp.job_id)}`}
+                      className="button button--secondary"
+                    >
+                      Interview Prep &rarr;
+                    </Link>
                   </div>
-                </div>
-
-                <p className="muted">{opp.result.category_rationale}</p>
-
-                {opp.result.why_it_matches.length > 0 && (
-                  <p>
-                    <strong>Why it matches:</strong>{" "}
-                    {opp.result.why_it_matches.slice(0, 2).join(" · ")}
-                  </p>
-                )}
-
-                {opp.result.trade_offs.length > 0 && (
-                  <p className="muted">
-                    <strong>Trade-offs:</strong> {opp.result.trade_offs.slice(0, 2).join(" · ")}
-                  </p>
-                )}
-
-                {opp.active_feedback.length > 0 && (
-                  <div className="opportunity-badges">
-                    {opp.active_feedback.map((fb) => (
-                      <span key={fb.feedback_id} className="badge badge--info">
-                        Feedback: {fb.feedback_type.replaceAll("_", " ")}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div className="card__actions">
-                  <button
-                    type="button"
-                    className="button button--secondary"
-                    onClick={() => void handleInspect(opp.job_id)}
-                  >
-                    Inspect Explanation &amp; Evidence
-                  </button>
-                </div>
-              </article>
-            ))}
+                </article>
+              );
+            })}
           </div>
         )}
       </section>
@@ -432,11 +774,12 @@ export function OpportunityInboxPanel({
           <div className="card__header">
             <div>
               <h3 id="opportunity-detail-heading" className="card__title">
-                {selected.job.title} — {selected.job.employer_name}
+                {selected.job.title} —{" "}
+                {selectedDecision?.decision.employer?.canonical_name ?? selected.job.employer_name}
               </h3>
               <p className="card__subtitle">
-                Source: {selected.job.source_kind} · Profile v{selected.profile_version} · Strategy v
-                {selected.strategy_version}
+                Deterministic Relevance Evaluation · Source: {selected.job.source_kind} · Profile v
+                {selected.profile_version} · Strategy v{selected.strategy_version}
               </p>
             </div>
             <div className="opportunity-badges">
@@ -448,6 +791,15 @@ export function OpportunityInboxPanel({
                 Feedback {selected.feedback_adjustment >= 0 ? "+" : ""}
                 {selected.feedback_adjustment.toFixed(1)})
               </span>
+              {selectedDecision && (
+                <span
+                  className={`badge ${CLASSIFICATION_BADGE_CLASS[selectedDecision.decision.pursuit_classification]}`}
+                >
+                  Decision:{" "}
+                  {selectedDecision.decision.pursuit_classification.replaceAll("_", " ")} (
+                  {selectedDecision.decision.recommended_action.replaceAll("_", " ")})
+                </span>
+              )}
             </div>
           </div>
 
@@ -463,6 +815,36 @@ export function OpportunityInboxPanel({
           )}
 
           <div className="stack">
+            <div className="excerpt" role="note">
+              <strong>Evaluation Transparency:</strong> Alignment and dimension scores are computed
+              by the deterministic rules engine from verified profile attributes, stated job text,
+              and public verification records. Any <code>ai_inferred</code> or{" "}
+              <code>unverified</code> evidence items below are labeled explicitly so certainty is
+              never overstated.
+            </div>
+
+            {selectedDecision && (
+              <div className="subform">
+                <div className="card__header">
+                  <h4>Decision Synthesis &amp; Recommended Next Action</h4>
+                  <span className="badge badge--info">
+                    Next: {selectedDecision.decision.recommended_action.replaceAll("_", " ")} (Priority{" "}
+                    {selectedDecision.decision.priority_score.toFixed(1)})
+                  </span>
+                </div>
+                <p className="muted">
+                  {selectedDecision.decision.result.priority_breakdown.disclaimer}
+                </p>
+                {selectedDecision.decision.result.why_it_matters.length > 0 && (
+                  <ul className="principles">
+                    {selectedDecision.decision.result.why_it_matters.map((m, idx) => (
+                      <li key={idx}>{m}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
             <div>
               <h4>Match Rationale</h4>
               <p>{selected.result.category_rationale}</p>
@@ -488,21 +870,32 @@ export function OpportunityInboxPanel({
 
             {selected.result.supporting_evidence.length > 0 && (
               <div>
-                <h4>Supporting Candidate Evidence</h4>
+                <h4>Supporting Candidate Evidence &amp; Origin</h4>
                 <div className="stack">
-                  {selected.result.supporting_evidence.map((ev) => (
-                    <div key={ev.evidence_id} className="evidence-card">
-                      <div className="evidence-card__top">
-                        <strong>{ev.claim}</strong>
-                        <span className="badge badge--info">
-                          {ev.verification_status} · {ev.source_type}
-                        </span>
+                  {selected.result.supporting_evidence.map((ev) => {
+                    const isAi = ev.source_type === "ai_inferred";
+                    const isConfirmed = ev.verification_status === "confirmed";
+                    return (
+                      <div key={ev.evidence_id} className="evidence-card">
+                        <div className="evidence-card__top">
+                          <strong>{ev.claim}</strong>
+                          <div className="opportunity-badges">
+                            <span
+                              className={`badge ${
+                                isAi ? "badge--warn" : isConfirmed ? "badge--ok" : "badge--info"
+                              }`}
+                            >
+                              {isAi ? "AI-Inferred (Verify)" : ev.source_type.replaceAll("_", " ")}
+                            </span>
+                            <span className="badge badge--neutral">{ev.verification_status}</span>
+                          </div>
+                        </div>
+                        <p className="muted">
+                          {ev.relevance_note} ({ev.attribute_path} · {ev.evidence_id})
+                        </p>
                       </div>
-                      <p className="muted">
-                        {ev.relevance_note} ({ev.attribute_path} · {ev.evidence_id})
-                      </p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -674,16 +1067,6 @@ export function OpportunityInboxPanel({
                       {credibility.employer.careers_page_url ?? "Unknown"} · Industry:{" "}
                       {credibility.employer.industry ?? "Unknown"}
                     </p>
-                    {credibility.employer.products_services.length > 0 && (
-                      <p className="muted">
-                        Products &amp; Focus: {credibility.employer.products_services.join(", ")}
-                      </p>
-                    )}
-                    {credibility.employer.engineering_focus.length > 0 && (
-                      <p className="muted">
-                        Documented Tech Stack: {credibility.employer.engineering_focus.join(", ")}
-                      </p>
-                    )}
                     <div className="card__actions">
                       <button
                         type="button"
@@ -699,35 +1082,6 @@ export function OpportunityInboxPanel({
                         Refresh Public Employer Research
                       </button>
                     </div>
-
-                    {credibility.employer_evidence.length > 0 && (
-                      <div className="stack">
-                        <h5>Employer Evidence &amp; Provenance</h5>
-                        {credibility.employer_evidence.slice(0, 6).map((ev) => (
-                          <div key={ev.evidence_id} className="evidence-card">
-                            <div className="evidence-card__top">
-                              <strong>{ev.claim}</strong>
-                              <span
-                                className={`badge ${
-                                  ev.verification_status === "verified_official"
-                                    ? "badge--ok"
-                                    : ev.verification_status === "conflicting"
-                                      ? "badge--err"
-                                      : "badge--neutral"
-                                }`}
-                              >
-                                {ev.verification_status.replaceAll("_", " ")} ·{" "}
-                                {Math.round(ev.confidence * 100)}%
-                              </span>
-                            </div>
-                            <p className="muted">
-                              Source ({ev.source_type.replaceAll("_", " ")}): {ev.source_url} ·
-                              Retrieved {new Date(ev.retrieved_at).toLocaleString()}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    )}
                   </div>
                 )}
               </div>
@@ -736,7 +1090,9 @@ export function OpportunityInboxPanel({
             <div className="subform">
               <h4>Candidate Feedback (Soft &amp; Reversible Ranking Signal)</h4>
               <p className="muted">
-                Feedback influences ranking gently without changing your hard constraints or profile facts.
+                Feedback adjusts ranking score gently and records your state, is{" "}
+                <strong>100% reversible</strong>, and <strong>never relaxes or bypasses</strong>{" "}
+                your Strategy Hard Constraints.
               </p>
               <label className="field">
                 <span className="field__label">Optional Note</span>
@@ -754,6 +1110,7 @@ export function OpportunityInboxPanel({
                     key={action.type}
                     type="button"
                     className="button button--secondary"
+                    title={action.hint}
                     disabled={feedbackBusy}
                     onClick={() => void handleRecordFeedback(selected.job_id, action.type)}
                   >
@@ -763,7 +1120,7 @@ export function OpportunityInboxPanel({
               </div>
 
               {selected.active_feedback.length > 0 && (
-                <div className="stack">
+                <div className="stack status-note">
                   <h5>Active Feedback</h5>
                   {selected.active_feedback.map((fb) => (
                     <div key={fb.feedback_id} className="evidence-card">
@@ -774,7 +1131,7 @@ export function OpportunityInboxPanel({
                         </span>
                         <button
                           type="button"
-                          className="button button--secondary"
+                          className="button button--secondary button--sm"
                           disabled={feedbackBusy}
                           onClick={() => void handleReverseFeedback(fb.feedback_id)}
                         >

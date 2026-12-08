@@ -288,6 +288,57 @@ class ResumeIngestionService:
         self._max_upload_size_bytes = max_upload_size_bytes
         self._temp_dir = str(temp_dir) if temp_dir is not None else None
 
+    def extract_from_path(
+        self,
+        *,
+        file_path: Path,
+        filename: str,
+        doc_type: ResumeDocumentType,
+        total_bytes: int,
+        extraction_id: str | None = None,
+    ) -> ResumeExtractionResult:
+        """Validate magic bytes and extract normalized resume text from a bounded local file."""
+        if total_bytes == 0:
+            raise EmptyFileError()
+        if total_bytes > self._max_upload_size_bytes:
+            raise FileTooLargeError(self._max_upload_size_bytes)
+
+        resolved_extraction_id = extraction_id or str(uuid.uuid4())
+        _validate_magic_bytes(file_path, doc_type)
+
+        if doc_type == "pdf":
+            extracted_text, page_count, status, warnings, metadata = (
+                _extract_pdf_document(file_path)
+            )
+        else:
+            extracted_text, page_count, status, warnings, metadata = (
+                _extract_docx_document(file_path)
+            )
+
+        logger.info(
+            "Resume extraction completed locally.",
+            extra={
+                "extraction_id": resolved_extraction_id,
+                "document_type": doc_type,
+                "status": status,
+                "size_bytes": total_bytes,
+                "character_count": len(extracted_text),
+                "warning_count": len(warnings),
+            },
+        )
+
+        return ResumeExtractionResult(
+            extraction_id=resolved_extraction_id,
+            filename=filename,
+            document_type=doc_type,
+            extracted_text=extracted_text,
+            character_count=len(extracted_text),
+            page_count=page_count,
+            status=status,
+            warnings=warnings,
+            metadata=metadata,
+        )
+
     async def extract_from_stream(
         self,
         *,
@@ -321,42 +372,12 @@ class ResumeIngestionService:
                         raise FileTooLargeError(self._max_upload_size_bytes)
                     handle.write(chunk)
 
-            if total_bytes == 0:
-                raise EmptyFileError()
-
-            _validate_magic_bytes(temp_path, doc_type)
-
-            if doc_type == "pdf":
-                extracted_text, page_count, status, warnings, metadata = (
-                    _extract_pdf_document(temp_path)
-                )
-            else:
-                extracted_text, page_count, status, warnings, metadata = (
-                    _extract_docx_document(temp_path)
-                )
-
-            logger.info(
-                "Resume extraction completed locally.",
-                extra={
-                    "extraction_id": extraction_id,
-                    "document_type": doc_type,
-                    "status": status,
-                    "size_bytes": total_bytes,
-                    "character_count": len(extracted_text),
-                    "warning_count": len(warnings),
-                },
-            )
-
-            return ResumeExtractionResult(
-                extraction_id=extraction_id,
+            return self.extract_from_path(
+                file_path=temp_path,
                 filename=filename,
-                document_type=doc_type,
-                extracted_text=extracted_text,
-                character_count=len(extracted_text),
-                page_count=page_count,
-                status=status,
-                warnings=warnings,
-                metadata=metadata,
+                doc_type=doc_type,
+                total_bytes=total_bytes,
+                extraction_id=extraction_id,
             )
         finally:
             # Always remove the temporary file on both success and failure.

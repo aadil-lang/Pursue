@@ -996,6 +996,14 @@ export function TargetRolesSectionCard({
       />
 
       <form className="card" onSubmit={(e) => void handleSaveInterests(e)}>
+        <div className="card__header">
+          <div>
+            <h3 className="card__title">Career Interests</h3>
+            <p className="card__subtitle">
+              Domains, themes, or problem spaces you want prioritized.
+            </p>
+          </div>
+        </div>
         <div className="form-grid">
           <label className="field field--full">
             <span className="field__label">

@@ -19,6 +19,15 @@ from pursue_api.core.exceptions import (
     ConsentRequiredError,
     DomainValidationError,
 )
+from pursue_api.core.principal import get_current_trusted_principal
+from pursue_api.domain.consent import (
+    AIConsentService,
+    CONSENT_PURPOSE_SPECS,
+)
+from pursue_api.persistence.consent_repository import (
+    ConsentDataCategory,
+    ConsentPurpose,
+)
 from pursue_api.domain.candidate import (
     AvailabilityConstraints,
     CandidateProfilePatch,
@@ -437,11 +446,62 @@ class AISuggestionService:
         *,
         ai_provider: StructuredAIProvider,
         profile_service: CandidateProfileService,
+        consent_service: AIConsentService | None = None,
     ) -> None:
         self._ai_provider = ai_provider
         self._profile_service = profile_service
+        self._consent_service = consent_service
         self._lock = threading.Lock()
         self._consent_grants: dict[str, _ConsentGrant] = {}
+
+    def _fail_closed_if_hosted_missing_consent_service(self) -> None:
+        if self._consent_service is None and get_current_trusted_principal() is not None:
+            raise ConsentRequiredError(
+                "Durable consent enforcement service is unavailable; failing closed without external AI transmission."
+            )
+
+    def _issue_preview_token(
+        self,
+        *,
+        owner_id: str,
+        consent_purpose: ConsentPurpose,
+        model_tier: ModelTier,
+        model_id: str,
+        payload_sha256: str,
+        data_categories: list[ConsentDataCategory],
+        include_document_content: bool,
+        source_reference: str | None,
+    ) -> tuple[str, datetime]:
+        now = datetime.now(timezone.utc)
+        if self._consent_service is not None:
+            spec = CONSENT_PURPOSE_SPECS[consent_purpose]
+            token, expires_at_iso = self._consent_service.issue_preview_token(
+                owner_id=owner_id,
+                consent_purpose=consent_purpose,
+                permitted_operation=spec.permitted_operation,
+                provider="gemini",
+                model_tier=model_tier,
+                model_id=model_id,
+                payload_sha256=payload_sha256,
+                data_categories=data_categories,
+                include_document_content=include_document_content,
+                source_reference=source_reference,
+                ttl_minutes=_CONSENT_TTL_MINUTES,
+            )
+            return token, datetime.fromisoformat(expires_at_iso.replace("Z", "+00:00"))
+
+        expires_at = now + timedelta(minutes=_CONSENT_TTL_MINUTES)
+        consent_token = str(uuid.uuid4())
+        with self._lock:
+            self._prune_expired_grants(now)
+            self._consent_grants[consent_token] = _ConsentGrant(
+                owner_id=owner_id,
+                payload_sha256=payload_sha256,
+                model_tier=model_tier,
+                source_reference=source_reference,
+                expires_at=expires_at,
+            )
+        return consent_token, expires_at
 
     def _prune_expired_grants(self, now: datetime) -> None:
         expired = [
@@ -491,20 +551,19 @@ class AISuggestionService:
             outbound_text=scrubbed.outbound_text,
             included_context=included_context,
         )
-
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(minutes=_CONSENT_TTL_MINUTES)
-        consent_token = str(uuid.uuid4())
-
-        with self._lock:
-            self._prune_expired_grants(now)
-            self._consent_grants[consent_token] = _ConsentGrant(
-                owner_id=owner_id,
-                payload_sha256=payload_sha256,
-                model_tier=model_tier,
-                source_reference=source_reference,
-                expires_at=expires_at,
-            )
+        categories: list[ConsentDataCategory] = ["sanitized_resume_text"]
+        if included_context.get("target_role_titles"):
+            categories.append("target_role_titles")
+        consent_token, expires_at = self._issue_preview_token(
+            owner_id=owner_id,
+            consent_purpose="resume_profile_extraction",
+            model_tier=model_tier,
+            model_id=model_id,
+            payload_sha256=payload_sha256,
+            data_categories=categories,
+            include_document_content=True,
+            source_reference=source_reference,
+        )
 
         return SuggestionPreviewResult(
             consent_token=consent_token,
@@ -531,8 +590,11 @@ class AISuggestionService:
         source_reference: str | None = None,
         redact_personal_identifiers: bool = True,
         model_tier: ModelTier = "primary",
+        consent_purpose: ConsentPurpose = "application_tailoring",
+        data_categories: list[ConsentDataCategory] | None = None,
+        include_document_content: bool = False,
     ) -> SuggestionPreviewResult:
-        """Issue a single-use consent token for custom application-prep outbound payloads."""
+        """Issue a single-use consent token for custom application-prep or interview outbound payloads."""
         scrubbed = scrub_outbound_text(
             raw_text,
             redact_personal_identifiers=redact_personal_identifiers,
@@ -544,18 +606,19 @@ class AISuggestionService:
             outbound_text=scrubbed.outbound_text,
             included_context=ctx,
         )
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(minutes=_CONSENT_TTL_MINUTES)
-        consent_token = str(uuid.uuid4())
-        with self._lock:
-            self._prune_expired_grants(now)
-            self._consent_grants[consent_token] = _ConsentGrant(
-                owner_id=owner_id,
-                payload_sha256=payload_sha256,
-                model_tier=model_tier,
-                source_reference=source_reference,
-                expires_at=expires_at,
-            )
+        resolved_categories = list(
+            data_categories or CONSENT_PURPOSE_SPECS[consent_purpose].default_categories
+        )
+        consent_token, expires_at = self._issue_preview_token(
+            owner_id=owner_id,
+            consent_purpose=consent_purpose,
+            model_tier=model_tier,
+            model_id=model_id,
+            payload_sha256=payload_sha256,
+            data_categories=resolved_categories,
+            include_document_content=include_document_content,
+            source_reference=source_reference,
+        )
         return SuggestionPreviewResult(
             consent_token=consent_token,
             destination="Google Gemini API (generativelanguage.googleapis.com)",
@@ -584,25 +647,57 @@ class AISuggestionService:
         user_content: str,
         response_schema: type[BaseModel],
         model_tier: ModelTier = "primary",
+        consent_purpose: ConsentPurpose = "application_tailoring",
+        data_categories: list[ConsentDataCategory] | None = None,
+        include_document_content: bool = False,
     ) -> tuple[str, ModelTier, str]:
-        """Verify Task 6 single-use consent & hash, then execute structured Gemini generation."""
+        """Verify durable & single-use Task 6 consent + hash, then execute Gemini generation."""
         resolved_context = included_context or {}
         model_id = self._ai_provider.resolve_model_id(model_tier)
-        grant = self._consume_consent(
-            owner_id=owner_id,
-            consent_granted=consent_granted,
-            consent_token=consent_token,
-            model_id=model_id,
-            outbound_text=outbound_text,
-            included_context=resolved_context,
+        self._fail_closed_if_hosted_missing_consent_service()
+        resolved_categories = list(
+            data_categories or CONSENT_PURPOSE_SPECS[consent_purpose].default_categories
         )
+        resolved_tier = model_tier
+        if self._consent_service is not None:
+            expected_hash = _compute_payload_hash(
+                model_id=model_id,
+                outbound_text=outbound_text,
+                included_context=resolved_context,
+            )
+            spec = CONSENT_PURPOSE_SPECS[consent_purpose]
+            token_record = self._consent_service.enforce_and_consume_operation(
+                owner_id=owner_id,
+                consent_purpose=consent_purpose,
+                permitted_operation=spec.permitted_operation,
+                provider="gemini",
+                model_tier=model_tier,
+                model_id=model_id,
+                required_categories=resolved_categories,
+                requires_document_content=include_document_content,
+                consent_granted=consent_granted,
+                consent_token=consent_token,
+                expected_payload_sha256=expected_hash,
+            )
+            resolved_tier = token_record.model_tier
+        else:
+            grant = self._consume_consent(
+                owner_id=owner_id,
+                consent_granted=consent_granted,
+                consent_token=consent_token,
+                model_id=model_id,
+                outbound_text=outbound_text,
+                included_context=resolved_context,
+            )
+            resolved_tier = grant.model_tier
+
         generation = self._ai_provider.generate_structured_json(
             system_instruction=system_instruction,
             user_content=user_content,
             response_schema=response_schema,
-            model_tier=grant.model_tier,
+            model_tier=resolved_tier,
         )
-        return (generation.raw_text, grant.model_tier, generation.model_id)
+        return (generation.raw_text, resolved_tier, generation.model_id)
 
     def _consume_consent(
         self,
@@ -654,21 +749,52 @@ class AISuggestionService:
         """Verify consent, invoke Gemini, and strictly validate all returned suggestions."""
         resolved_context = included_context or {}
         model_id = self._ai_provider.resolve_model_id(model_tier)
-        grant = self._consume_consent(
-            owner_id=owner_id,
-            consent_granted=consent_granted,
-            consent_token=consent_token,
-            model_id=model_id,
-            outbound_text=outbound_text,
-            included_context=resolved_context,
-        )
+        self._fail_closed_if_hosted_missing_consent_service()
+
+        resolved_tier: ModelTier = model_tier
+        token_source_ref: str | None = None
+        if self._consent_service is not None:
+            expected_hash = _compute_payload_hash(
+                model_id=model_id,
+                outbound_text=outbound_text,
+                included_context=resolved_context,
+            )
+            categories: list[ConsentDataCategory] = ["sanitized_resume_text"]
+            if resolved_context.get("target_role_titles"):
+                categories.append("target_role_titles")
+            token_record = self._consent_service.enforce_and_consume_operation(
+                owner_id=owner_id,
+                consent_purpose="resume_profile_extraction",
+                permitted_operation="extract_resume_suggestions",
+                provider="gemini",
+                model_tier=model_tier,
+                model_id=model_id,
+                required_categories=categories,
+                requires_document_content=True,
+                consent_granted=consent_granted,
+                consent_token=consent_token,
+                expected_payload_sha256=expected_hash,
+            )
+            resolved_tier = token_record.model_tier
+            token_source_ref = token_record.source_reference
+        else:
+            grant = self._consume_consent(
+                owner_id=owner_id,
+                consent_granted=consent_granted,
+                consent_token=consent_token,
+                model_id=model_id,
+                outbound_text=outbound_text,
+                included_context=resolved_context,
+            )
+            resolved_tier = grant.model_tier
+            token_source_ref = grant.source_reference
 
         prompt_input = _wrap_untrusted_document(outbound_text, resolved_context)
         generation = self._ai_provider.generate_structured_json(
             system_instruction=_SYSTEM_INSTRUCTION,
             user_content=prompt_input,
             response_schema=GeminiSuggestionEnvelope,
-            model_tier=grant.model_tier,
+            model_tier=resolved_tier,
         )
 
         try:
@@ -685,7 +811,7 @@ class AISuggestionService:
 
         validated_items: list[ValidatedProfileSuggestion] = []
         rejected_count = 0
-        resolved_ref = source_reference or grant.source_reference
+        resolved_ref = source_reference or token_source_ref
 
         for raw_item in envelope.suggestions:
             try:
@@ -741,7 +867,7 @@ class AISuggestionService:
             "Validated Gemini resume suggestion batch.",
             extra={
                 "provider": "gemini",
-                "model_tier": grant.model_tier,
+                "model_tier": resolved_tier,
                 "model_id": generation.model_id,
                 "suggestion_count": len(validated_items),
                 "rejected_invalid_count": rejected_count,
@@ -751,7 +877,7 @@ class AISuggestionService:
         return SuggestionExtractionBatch(
             batch_id=batch_id,
             provider="gemini",
-            model_tier=grant.model_tier,
+            model_tier=resolved_tier,
             model_id=generation.model_id,
             source_reference=resolved_ref,
             suggestions=validated_items,

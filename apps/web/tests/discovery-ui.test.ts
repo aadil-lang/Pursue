@@ -8,12 +8,17 @@ import type {
 } from "../../../packages/contracts/src/index.ts";
 import {
   ApiClientError,
+  cancelWorkflow,
   clearLocalApiToken,
   deleteDiscoverySource,
+  enqueueDiscoveryWorkflow,
   listDiscoveredJobs,
   listDiscoverySourceRuns,
   listDiscoverySources,
+  listWorkflows,
   registerDiscoverySource,
+  resumeWorkflow,
+  retryWorkflow,
   setLocalApiToken,
   triggerDiscoveryCrawl,
   updateDiscoverySource,
@@ -418,6 +423,79 @@ test("7 & 8. empty state overview and 401/409/API error formatting", async () =>
         err.code === "unauthorized",
     );
   } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("durable workflow API client routes list, enqueue, retry, resume, and cancel cleanly", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string }> = [];
+  const sampleWorkflow = {
+    workflow_id: "wf-1",
+    owner_id: "local-default",
+    profile_id: null,
+    workflow_kind: "discovery_crawl_pipeline",
+    idempotency_key: "key-1",
+    trigger_type: "manual",
+    status: "completed",
+    current_step: null,
+    attempt_count: 1,
+    max_attempts: 3,
+    next_retry_at: null,
+    lease_expires_at: null,
+    heartbeat_at: null,
+    last_error_category: null,
+    last_error_message: null,
+    input_refs: { source_id: "src-1" },
+    result_summary: {},
+    cancel_requested: false,
+    created_at: "2026-12-06T00:00:00Z",
+    started_at: "2026-12-06T00:00:01Z",
+    completed_at: "2026-12-06T00:00:02Z",
+    updated_at: "2026-12-06T00:00:02Z",
+    steps: [],
+    deduplicated: false,
+  };
+  try {
+    setLocalApiToken("wf-test-token");
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      requests.push({ url, method });
+      if (url.includes("/api/v1/workflows?") || url.endsWith("/api/v1/workflows")) {
+        return new Response(JSON.stringify({ workflows: [sampleWorkflow] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(sampleWorkflow), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const listed = await listWorkflows({ status: "completed", limit: 10 });
+    assert.equal(listed.workflows.length, 1);
+
+    const enq = await enqueueDiscoveryWorkflow({ source_id: "src-1", execute_now: true });
+    assert.equal(enq.workflow_id, "wf-1");
+
+    await retryWorkflow("wf-1", true);
+    await resumeWorkflow("wf-1");
+    await cancelWorkflow("wf-1");
+
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${new URL(r.url).pathname}`),
+      [
+        "GET /api/v1/workflows",
+        "POST /api/v1/workflows/discovery/enqueue",
+        "POST /api/v1/workflows/wf-1/retry",
+        "POST /api/v1/workflows/wf-1/resume",
+        "POST /api/v1/workflows/wf-1/cancel",
+      ],
+    );
+  } finally {
+    clearLocalApiToken();
     globalThis.fetch = originalFetch;
   }
 });

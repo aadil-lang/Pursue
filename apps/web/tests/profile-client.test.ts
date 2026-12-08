@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import type {
   AttributeTraceability,
@@ -7,43 +9,70 @@ import type {
 } from "../../../packages/contracts/src/index.ts";
 import {
   ApiClientError,
+  AUTH_REQUIRED_EVENT,
   approveApplicationPackage,
+  checkConsentReadiness,
   clearLocalApiToken,
+  completeDocumentUpload,
   createApplicationWorkspace,
   createCandidateProfile,
+  createDocumentUploadIntent,
   createInterviewWorkspace,
+  deleteAuthenticatedAccount,
+  downloadExportedPackageBinary,
   evaluateDecisionsBatch,
+  exportApplicationPackage,
   extractResumeSuggestions,
   fetchBackendHealth,
   finishMockInterviewSession,
   generateTailoredResume,
+  getAccountDeletionStatus,
   getApiBaseUrl,
+  getConsentPolicyCatalog,
+  getCoordinatorStatus,
   getDecisionDetail,
+  getDocumentStorageCapabilities,
+  getExportDownloadUrl,
   getGeminiStatus,
+  getHostedCsrfToken,
+  getHostedLoginUrl,
+  getHostedSessionStatus,
   getJobCredibility,
   getLocalSessionStatus,
   getOpportunityStrategy,
   getProfileVersions,
+  getRequestCredentials,
+  grantExternalAIConsent,
   hasLocalApiToken,
   invalidateLocalSessionToken,
   listCandidateProfiles,
+  listConsentEvents,
+  listConsentGrants,
   listOpportunities,
   listPrioritizedDecisions,
+  logoutHostedSession,
   pauseMockInterviewSession,
   previewResumeSuggestions,
   recordOpportunityFeedback,
+  refreshCoordinatorActionQueue,
   researchEmployer,
   resolveEmployers,
   resumeMockInterviewSession,
   reverseDecisionFeedback,
   reverseOpportunityFeedback,
   reviewProfileEvidence,
+  revokeExternalAIConsent,
   setGeminiCredential,
+  setHostedCookieAuth,
+  setHostedCsrfToken,
   setLocalApiToken,
   startMockInterviewSession,
   submitDecisionFeedback,
   submitMockInterviewAnswer,
+  switchHostedTenant,
   updateCandidateProfile,
+  uploadFileToPresignedUrl,
+  uploadResumeViaDocumentWorkflow,
   verifyJobVacancy,
 } from "../src/lib/api-client.ts";
 import {
@@ -857,5 +886,705 @@ test("getApiBaseUrl supports same-origin Vercel routing while preserving localho
       process.env.NEXT_PUBLIC_API_BASE_URL = originalEnv;
     }
     (globalThis as { window?: unknown }).window = originalWindow;
+  }
+});
+
+test("hosted auth client uses credentials include, attaches in-memory X-CSRF-Token on writes, and sanitizes login URL", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: { url: string; method: string; credentials?: RequestCredentials; csrf?: string }[] = [];
+
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      requests.push({
+        url,
+        method: init?.method ?? "GET",
+        credentials: init?.credentials,
+        csrf: headers["X-CSRF-Token"],
+      });
+
+      if (url.endsWith("/api/v1/auth/session")) {
+        return new Response(
+          JSON.stringify({
+            auth_mode: "hosted_oidc",
+            authenticated: true,
+            user_id: "user-1",
+            tenant_id: "tenant-a",
+            role: "owner",
+            primary_email: "alice@example.test",
+            display_name: "Alice",
+            csrf_token: "csrf-secret-from-server",
+            memberships: [{ tenant_id: "tenant-a", role: "owner", status: "active" }],
+            idle_expires_at: "2026-12-06T00:00:00Z",
+            absolute_expires_at: "2026-12-06T10:00:00Z",
+            rotated: false,
+            switched: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/switch-tenant")) {
+        return new Response(
+          JSON.stringify({
+            auth_mode: "hosted_oidc",
+            authenticated: true,
+            user_id: "user-1",
+            tenant_id: "tenant-b",
+            role: "member",
+            primary_email: "alice@example.test",
+            display_name: "Alice",
+            csrf_token: "csrf-rotated-token",
+            memberships: [
+              { tenant_id: "tenant-a", role: "owner", status: "active" },
+              { tenant_id: "tenant-b", role: "member", status: "active" },
+            ],
+            idle_expires_at: "2026-12-06T00:00:00Z",
+            absolute_expires_at: "2026-12-06T10:00:00Z",
+            rotated: true,
+            switched: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/logout")) {
+        return new Response(
+          JSON.stringify({ authenticated: false, logged_out: true }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const session = await getHostedSessionStatus();
+    assert.equal(session.tenant_id, "tenant-a");
+    assert.equal(getHostedCsrfToken(), "csrf-secret-from-server");
+
+    const switched = await switchHostedTenant("tenant-b");
+    assert.equal(switched.tenant_id, "tenant-b");
+    assert.equal(getHostedCsrfToken(), "csrf-rotated-token");
+
+    await logoutHostedSession();
+    assert.equal(getHostedCsrfToken(), null);
+
+    // GET session omits CSRF header and sends credentials: include
+    assert.equal(requests[0]?.credentials, "include");
+    assert.equal(requests[0]?.csrf, undefined);
+    // POST switch-tenant and POST logout include matching in-memory X-CSRF-Token
+    assert.equal(requests[1]?.csrf, "csrf-secret-from-server");
+    assert.equal(requests[2]?.csrf, "csrf-rotated-token");
+    assert.equal(
+      getHostedLoginUrl("//evil.example/steal").endsWith("/api/v1/auth/login?next=%2F"),
+      true,
+    );
+  } finally {
+    setHostedCookieAuth(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("local SQLite mode uses credentials omit instead of include while hosted mode uses include and attaches CSRF on exports", async () => {
+  const originalFetch = globalThis.fetch;
+  const recorded: { url: string; credentials?: RequestCredentials; auth?: string; csrf?: string }[] = [];
+
+  try {
+    setHostedCookieAuth(null);
+    assert.equal(getRequestCredentials(), "same-origin");
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      recorded.push({
+        url,
+        credentials: init?.credentials,
+        auth: headers.Authorization,
+        csrf: headers["X-CSRF-Token"],
+      });
+
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            service: "pursue-api",
+            version: "0.1.0",
+            environment: "development",
+            database: {
+              backend: url.includes("hosted") ? "postgres" : "sqlite",
+              status: "ok",
+              encrypted: true,
+              in_memory: false,
+            },
+            ai: { provider: "none", configured: false, active: false },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.endsWith("/api/v1/profiles")) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "unauthorized",
+              message: "Missing local bearer session token.",
+              request_id: "req-401",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.endsWith("/export")) {
+        return new Response("pdf-bytes", {
+          status: 200,
+          headers: { "Content-Type": "application/pdf" },
+        });
+      }
+
+      return new Response(JSON.stringify({ profiles: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await fetchBackendHealth();
+    assert.equal(getRequestCredentials(), "omit");
+
+    setLocalApiToken("local-dev-secret-token");
+    await assert.rejects(
+      () => listCandidateProfiles(),
+      (err: unknown) => err instanceof ApiClientError && err.status === 401 && err.code === "unauthorized",
+    );
+    assert.equal(recorded[1]?.credentials, "omit");
+    assert.equal(recorded[1]?.auth, "Bearer local-dev-secret-token");
+    assert.equal(hasLocalApiToken(), false);
+
+    setHostedCookieAuth(true);
+    setHostedCsrfToken("csrf-export-token");
+    const blob = await exportApplicationPackage("prof-1", "prep-1", "pdf");
+    assert.equal(blob.size > 0, true);
+    assert.equal(recorded[2]?.credentials, "include");
+    assert.equal(recorded[2]?.csrf, "csrf-export-token");
+    assert.equal(typeof AUTH_REQUIRED_EVENT, "string");
+  } finally {
+    clearLocalApiToken();
+    setHostedCookieAuth(null);
+    setHostedCsrfToken(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Stage F0 UI hygiene: CSS overflow guards, focus-visible, clean markup, and ARIA tab semantics", () => {
+  const webSrcDir = path.resolve(import.meta.dirname, "../src");
+  const cssPath = path.join(webSrcDir, "app/globals.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+
+  assert.equal(css.includes(":focus-visible"), true);
+  assert.match(css, /\.subform__actions\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.evidence-card__buttons\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.equal((css.match(/\.stat-grid\s*\{/g) ?? []).length, 1);
+  assert.equal(css.includes("color-scheme: dark;"), true);
+
+  const interviewSrc = fs.readFileSync(
+    path.join(webSrcDir, "components/InterviewWorkspacePanel.tsx"),
+    "utf8",
+  );
+  assert.equal(interviewSrc.includes("field__input"), false);
+  assert.equal(interviewSrc.includes("-- Select prioritized opportunity --"), true);
+  assert.equal(interviewSrc.includes('className="preview__content"'), true);
+
+  const prioritiesSrc = fs.readFileSync(
+    path.join(webSrcDir, "components/PrioritizedOpportunitiesPanel.tsx"),
+    "utf8",
+  );
+  assert.equal(prioritiesSrc.includes("metric__label"), false);
+  assert.equal(prioritiesSrc.includes("metric__value"), false);
+  assert.equal(prioritiesSrc.includes('className="filter-toolbar'), true);
+  assert.equal(prioritiesSrc.includes('role="tab"'), true);
+  assert.equal(prioritiesSrc.includes("aria-selected"), true);
+
+  const inboxSrc = fs.readFileSync(
+    path.join(webSrcDir, "components/OpportunityInboxPanel.tsx"),
+    "utf8",
+  );
+  assert.equal(inboxSrc.includes("metric__label"), false);
+  assert.equal(inboxSrc.includes('role="tab"'), true);
+  assert.equal(inboxSrc.includes("aria-selected"), true);
+
+  const workspaceSrc = fs.readFileSync(
+    path.join(webSrcDir, "components/ProfileWorkspace.tsx"),
+    "utf8",
+  );
+  assert.equal(workspaceSrc.includes('role="tablist"'), true);
+  assert.equal(workspaceSrc.includes('role="tab"'), true);
+  assert.equal(workspaceSrc.includes("aria-selected"), true);
+  assert.equal(workspaceSrc.includes("<form"), true);
+
+  const pageSrc = fs.readFileSync(path.join(webSrcDir, "app/page.tsx"), "utf8");
+  assert.equal(pageSrc.includes("Phase 1"), false);
+  assert.equal(pageSrc.includes("SQLCipher"), false);
+});
+
+test("Stage F1 coordinator api-client functions and multi-route architecture invariants", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    setLocalApiToken("f1-coord-test-token");
+    setHostedCookieAuth(false);
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/coordinator/status")) {
+        return new Response(
+          JSON.stringify({
+            processed_crawl_run_count: 2,
+            recent_discovery_runs: [],
+            recent_profile_runs: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/coordinator/profiles/prof-1/action-queue/refresh")) {
+        assert.equal(init?.method, "POST");
+        return new Response(
+          JSON.stringify({
+            owner_id: "local-default",
+            profile_id: "prof-1",
+            reason: "manual",
+            status: "completed",
+            vacancies_verified: 3,
+            vacancies_failed: 0,
+            decisions_evaluated: 4,
+            decisions_skipped_fresh: 0,
+            warnings: [],
+            errors: [],
+            started_at: "2026-12-06T00:00:00Z",
+            finished_at: "2026-12-06T00:00:01Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const status = await getCoordinatorStatus();
+    assert.equal(status.processed_crawl_run_count, 2);
+
+    const refresh = await refreshCoordinatorActionQueue("prof-1");
+    assert.equal(refresh.decisions_evaluated, 4);
+    assert.equal(refresh.vacancies_verified, 3);
+  } finally {
+    clearLocalApiToken();
+    setHostedCookieAuth(null);
+    globalThis.fetch = originalFetch;
+  }
+
+  const webSrcDir = path.resolve(import.meta.dirname, "../src");
+  for (const route of [
+    "app/dashboard/page.tsx",
+    "app/profile/page.tsx",
+    "app/opportunities/page.tsx",
+    "app/applications/page.tsx",
+    "app/interviews/page.tsx",
+    "app/settings/page.tsx",
+  ]) {
+    assert.equal(fs.existsSync(path.join(webSrcDir, route)), true, `Missing route ${route}`);
+  }
+
+  const layoutSrc = fs.readFileSync(path.join(webSrcDir, "app/layout.tsx"), "utf8");
+  assert.equal(layoutSrc.includes("WorkspaceProvider"), true);
+
+  const pageSrc = fs.readFileSync(path.join(webSrcDir, "app/page.tsx"), "utf8");
+  assert.equal(pageSrc.includes('redirect("/dashboard")'), true);
+});
+
+test("private object storage and presigned resume/export API helpers behave cleanly", async () => {
+  const originalFetch = globalThis.fetch;
+  setHostedCookieAuth(true);
+  setHostedCsrfToken("csrf-p205-token");
+
+  const calls: Array<{ url: string; method: string; credentials?: RequestCredentials; headers?: HeadersInit }> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? "GET";
+    calls.push({ url, method, credentials: init?.credentials, headers: init?.headers });
+
+    if (url.endsWith("/api/v1/documents/capabilities")) {
+      return new Response(
+        JSON.stringify({
+          configured: true,
+          presigned_supported: true,
+          provider: "s3_compatible",
+          max_upload_size_bytes: 10485760,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.endsWith("/api/v1/documents/upload-intent")) {
+      return new Response(
+        JSON.stringify({
+          document: {
+            document_id: "doc-1",
+            profile_id: "prof-1",
+            prep_id: null,
+            document_kind: "resume_source",
+            upload_state: "pending_upload",
+            content_type: "application/pdf",
+            original_filename: "resume.pdf",
+            expected_size_bytes: 12,
+            actual_size_bytes: null,
+            actual_sha256: null,
+            character_count: null,
+            page_count: null,
+            extraction_status: null,
+            warnings: [],
+            extraction_metadata: null,
+            error_code: null,
+            error_message: null,
+            upload_intent_expires_at: "2026-12-06T00:05:00Z",
+            verified_at: null,
+            processed_at: null,
+            created_at: "2026-12-06T00:00:00Z",
+            updated_at: "2026-12-06T00:00:00Z",
+          },
+          upload: {
+            url: "https://storage.example.test/bucket/v1/stg/t/doc-1/nonce?X-Amz-Signature=abc",
+            method: "PUT",
+            headers: { "Content-Type": "application/pdf" },
+            expires_in_seconds: 180,
+            max_size_bytes: 10485760,
+          },
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.startsWith("https://storage.example.test/")) {
+      // Must never include PURSUE auth/CSRF headers or credentials to third-party presigned object URL
+      const h = (init?.headers ?? {}) as Record<string, string>;
+      assert.equal(init?.credentials, "omit");
+      assert.equal(h["X-CSRF-Token"], undefined);
+      assert.equal(h["Authorization"], undefined);
+      if (url.includes("expired=1")) {
+        return new Response("Expired", { status: 403 });
+      }
+      return new Response("", { status: 200 });
+    }
+
+    if (url.endsWith("/api/v1/documents/doc-1/complete")) {
+      return new Response(
+        JSON.stringify({
+          document: {
+            document_id: "doc-1",
+            profile_id: "prof-1",
+            prep_id: null,
+            document_kind: "resume_source",
+            upload_state: "processed",
+            content_type: "application/pdf",
+            original_filename: "resume.pdf",
+            expected_size_bytes: 12,
+            actual_size_bytes: 12,
+            actual_sha256: "a".repeat(64),
+            character_count: 18,
+            page_count: 1,
+            extraction_status: "EXTRACTED",
+            warnings: [],
+            extraction_metadata: null,
+            error_code: null,
+            error_message: null,
+            upload_intent_expires_at: "2026-12-06T00:05:00Z",
+            verified_at: "2026-12-06T00:00:01Z",
+            processed_at: "2026-12-06T00:00:02Z",
+            created_at: "2026-12-06T00:00:00Z",
+            updated_at: "2026-12-06T00:00:02Z",
+          },
+          extraction: {
+            extraction_id: "doc-1",
+            filename: "resume.pdf",
+            document_type: "pdf",
+            extracted_text: "Sample Resume Text",
+            character_count: 18,
+            page_count: 1,
+            status: "EXTRACTED",
+            warnings: [],
+            metadata: null,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.endsWith("/api/v1/profiles/prof-1/applications/prep-1/exports/exp-1/download-url")) {
+      return new Response(
+        JSON.stringify({
+          document_id: "doc-exp-1",
+          filename: "pursue_application.pdf",
+          content_type: "application/pdf",
+          download_url: "https://storage.example.test/bucket/v1/dl/t/doc-exp-1/nonce?X-Amz-Signature=def",
+          method: "GET",
+          headers: {},
+          expires_in_seconds: 120,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.endsWith("/api/v1/profiles/prof-1/applications/prep-1/exports/exp-1/download")) {
+      return new Response(new Blob(["%PDF-1.4 mock"]), { status: 200 });
+    }
+
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const caps = await getDocumentStorageCapabilities();
+    assert.equal(caps.presigned_supported, true);
+    assert.equal(caps.provider, "s3_compatible");
+
+    const file = new File(["%PDF-1.4 abc"], "resume.pdf", { type: "application/pdf" });
+    let lastProgress = 0;
+    const completed = await uploadResumeViaDocumentWorkflow(file, {
+      profileId: "prof-1",
+      onProgress: (p) => {
+        lastProgress = p;
+      },
+    });
+    assert.equal(completed.document.upload_state, "processed");
+    assert.equal(completed.extraction?.extracted_text, "Sample Resume Text");
+    assert.equal(lastProgress, 100);
+
+    // Expired presigned PUT error surfaces clean code for UI retry UX
+    await assert.rejects(
+      () =>
+        uploadFileToPresignedUrl(
+          {
+            url: "https://storage.example.test/bucket/v1/stg/t/doc-1/nonce?expired=1",
+            method: "PUT",
+            headers: { "Content-Type": "application/pdf" },
+            expires_in_seconds: 180,
+            max_size_bytes: 10485760,
+          },
+          file,
+        ),
+      (err: unknown) => err instanceof ApiClientError && err.code === "upload_intent_expired",
+    );
+
+    const dl = await getExportDownloadUrl("prof-1", "prep-1", "exp-1");
+    assert.equal(dl.document_id, "doc-exp-1");
+    assert.equal(dl.expires_in_seconds, 120);
+
+    const blob = await downloadExportedPackageBinary("prof-1", "prep-1", "exp-1");
+    assert.equal(await blob.text(), "%PDF-1.4 mock");
+
+    // Verify direct upload did not send PURSUE credentials
+    const s3Put = calls.find((c) => c.url.startsWith("https://storage.example.test/"));
+    assert.equal(s3Put?.credentials, "omit");
+  } finally {
+    clearLocalApiToken();
+    setHostedCookieAuth(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("durable external AI consent grant, revoke, readiness check, and Settings component integration", async () => {
+  const originalFetch = globalThis.fetch;
+  setHostedCookieAuth(true);
+  setHostedCsrfToken("csrf-p206-token");
+
+  const grantRecord = {
+    grant_id: "grant-1",
+    consent_purpose: "resume_profile_extraction",
+    permitted_operation: "extract_resume_suggestions",
+    provider: "gemini",
+    model_tiers: ["primary"],
+    allowed_model_ids: [],
+    data_categories: ["sanitized_resume_text"],
+    include_document_content: true,
+    status: "active",
+    policy_version: "2026-12-06.v1",
+    disclosure_text: "Disclosure",
+    disclosure_sha256: "a".repeat(64),
+    grant_note: null,
+    revocation_reason: null,
+    superseded_by_grant_id: null,
+    granted_by_actor_id: "user-1",
+    revoked_by_actor_id: null,
+    created_at: "2026-12-06T00:00:00Z",
+    effective_at: "2026-12-06T00:00:00Z",
+    expires_at: "2027-01-05T00:00:00Z",
+    revoked_at: null,
+    superseded_at: null,
+    updated_at: "2026-12-06T00:00:00Z",
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/api/v1/consent/policy")) {
+      return new Response(
+        JSON.stringify({
+          durable_enforcement_enabled: true,
+          policy_version: "2026-12-06.v1",
+          purposes: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/v1/consent/grants") && (init?.method ?? "GET") === "POST") {
+      return new Response(
+        JSON.stringify({ grant: grantRecord, superseded_grant: null }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.startsWith(`${getApiBaseUrl()}/api/v1/consent/grants`)) {
+      if (url.endsWith("/revoke")) {
+        return new Response(
+          JSON.stringify({ ...grantRecord, status: "revoked", revoked_at: "2026-12-06T01:00:00Z" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ durable_enforcement_enabled: true, grants: [grantRecord] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/consent/events")) {
+      return new Response(JSON.stringify({ events: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.endsWith("/api/v1/consent/check")) {
+      return new Response(
+        JSON.stringify({
+          satisfied: false,
+          mode_enforced: true,
+          durable_enforcement_enabled: true,
+          consent_purpose: "application_tailoring",
+          permitted_operation: "generate_application_drafts",
+          provider: "gemini",
+          reason_code: "consent_grant_missing",
+          reason_message: "Open Settings -> External AI Consent to authorize.",
+          missing_categories: ["job_posting_context"],
+          active_grant: null,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const policy = await getConsentPolicyCatalog();
+    assert.equal(policy.durable_enforcement_enabled, true);
+
+    const granted = await grantExternalAIConsent({
+      consent_purpose: "resume_profile_extraction",
+      provider: "gemini",
+      model_tiers: ["primary"],
+      data_categories: ["sanitized_resume_text"],
+      include_document_content: true,
+      acknowledge_disclosure: true,
+    });
+    assert.equal(granted.grant.status, "active");
+
+    const listed = await listConsentGrants();
+    assert.equal(listed.grants.length, 1);
+
+    const revoked = await revokeExternalAIConsent("grant-1", "Done");
+    assert.equal(revoked.status, "revoked");
+
+    const events = await listConsentEvents();
+    assert.deepEqual(events.events, []);
+
+    const check = await checkConsentReadiness({
+      consent_purpose: "application_tailoring",
+    });
+    assert.equal(check.satisfied, false);
+    assert.equal(check.reason_code, "consent_grant_missing");
+
+    const settingsSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../src/components/SettingsRouteView.tsx"),
+      "utf8",
+    );
+    assert.equal(settingsSrc.includes("AIConsentSettingsCard"), true);
+  } finally {
+    clearLocalApiToken();
+    setHostedCookieAuth(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("account deletion API client, CSRF clearing, and Settings integration work cleanly", async () => {
+  const originalFetch = globalThis.fetch;
+  setHostedCookieAuth(true);
+  setHostedCsrfToken("csrf-del-tok-123");
+  const seenHeaders: Array<{ url: string; csrf: string | null }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const hdrs = new Headers(init?.headers);
+    seenHeaders.push({ url, csrf: hdrs.get("x-csrf-token") });
+    if (url.endsWith("/api/v1/account/deletion-status")) {
+      return new Response(
+        JSON.stringify({
+          deletion_id: "del-1",
+          status: "partial_failure",
+          workflow_id: "wf-del-1",
+          keys_revoked_count: 1,
+          objects_deleted_count: 1,
+          pending_objects_count: 1,
+          records_purged: false,
+          last_error_category: "object_storage_cleanup_partial",
+          last_error_message: "Temporary storage outage",
+          requested_at: "2026-12-07T00:00:00Z",
+          completed_at: null,
+          updated_at: "2026-12-07T00:00:01Z",
+          backup_retention_disclosure: "Backups expire per retention schedule.",
+          shared_catalog_preserved: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/v1/account/delete")) {
+      return new Response(
+        JSON.stringify({
+          deletion_id: "del-1",
+          status: "completed",
+          workflow_id: "wf-del-1",
+          keys_revoked_count: 1,
+          objects_deleted_count: 2,
+          pending_objects_count: 0,
+          records_purged: true,
+          last_error_category: null,
+          last_error_message: null,
+          requested_at: "2026-12-07T00:00:00Z",
+          completed_at: "2026-12-07T00:00:02Z",
+          updated_at: "2026-12-07T00:00:02Z",
+          backup_retention_disclosure: "Backups expire per retention schedule.",
+          shared_catalog_preserved: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const partial = await getAccountDeletionStatus();
+    assert.equal(partial.status, "partial_failure");
+    assert.equal(partial.pending_objects_count, 1);
+
+    const receipt = await deleteAuthenticatedAccount("DELETE MY ACCOUNT");
+    assert.equal(receipt.records_purged, true);
+    assert.equal(seenHeaders[1].csrf, "csrf-del-tok-123");
+    assert.equal(getHostedCsrfToken(), null);
+
+    const settingsSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../src/components/SettingsRouteView.tsx"),
+      "utf8",
+    );
+    assert.equal(settingsSrc.includes("AccountDeletionCard"), true);
+  } finally {
+    setHostedCookieAuth(null);
+    globalThis.fetch = originalFetch;
   }
 });

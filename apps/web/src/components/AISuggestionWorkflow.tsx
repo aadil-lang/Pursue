@@ -1,8 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import type {
   AcceptedSuggestionInput,
+  ConsentCheckResponse,
+  ConsentDataCategory,
   GeminiModelTier,
   GeminiStatusResponse,
   ResumeExtractionResponse,
@@ -13,6 +16,7 @@ import type {
 import {
   ApiClientError,
   applyResumeSuggestions,
+  checkConsentReadiness,
   extractResumeSuggestions,
   getGeminiStatus,
   previewResumeSuggestions,
@@ -22,6 +26,7 @@ interface AISuggestionWorkflowProps {
   extraction: ResumeExtractionResponse;
   activeProfileId: string | null;
   onSuggestionsApplied: () => Promise<void>;
+  isHostedMode?: boolean;
 }
 
 type SuggestionDecision = "pending" | "accepted" | "rejected";
@@ -56,6 +61,7 @@ export function AISuggestionWorkflow({
   extraction,
   activeProfileId,
   onSuggestionsApplied,
+  isHostedMode = false,
 }: AISuggestionWorkflowProps) {
   const [geminiStatus, setGeminiStatus] = useState<GeminiStatusResponse | null>(
     null,
@@ -74,6 +80,7 @@ export function AISuggestionWorkflow({
   >(null);
   const [error, setError] = useState<string | null>(null);
   const [applySuccess, setApplySuccess] = useState<string | null>(null);
+  const [consentCheck, setConsentCheck] = useState<ConsentCheckResponse | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -82,6 +89,27 @@ export function AISuggestionWorkflow({
       .catch(() => setGeminiStatus(null));
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (!geminiStatus?.configured) return;
+    const controller = new AbortController();
+    const cats: ConsentDataCategory[] = includeContext
+      ? ["sanitized_resume_text", "target_role_titles"]
+      : ["sanitized_resume_text"];
+    void checkConsentReadiness(
+      {
+        consent_purpose: "resume_profile_extraction",
+        provider: "gemini",
+        model_tier: modelTier,
+        required_categories: cats,
+        include_document_content: true,
+      },
+      controller.signal,
+    )
+      .then(setConsentCheck)
+      .catch(() => setConsentCheck(null));
+    return () => controller.abort();
+  }, [geminiStatus?.configured, includeContext, modelTier]);
 
   if (!extraction.extracted_text.trim()) {
     return null;
@@ -264,9 +292,9 @@ export function AISuggestionWorkflow({
 
       {!geminiStatus?.configured && (
         <p className="muted">
-          Configure a Gemini API key in the <strong>System &amp; Privacy</strong>{" "}
-          tab to enable optional AI-assisted structuring. Local extraction works
-          without Gemini.
+          {isHostedMode
+            ? "Gemini AI structuring is not configured for this hosted deployment. Resume text extraction works without Gemini."
+            : "Configure a Gemini API key in the System & Privacy tab to enable optional AI-assisted structuring. Local extraction works without Gemini."}
         </p>
       )}
 
@@ -340,6 +368,20 @@ export function AISuggestionWorkflow({
                 : "Preview Outbound Gemini Payload"}
             </button>
           </div>
+          {consentCheck && !consentCheck.satisfied && (
+            <div className="warning-box status-note" role="status">
+              <p className="warning-box__title">
+                External AI Permission Required ({consentCheck.reason_code ?? "consent_required"})
+              </p>
+              <p className="muted">
+                {consentCheck.reason_message ??
+                  "Grant scoped external AI consent in Settings before transmitting resume content to Gemini."}
+              </p>
+              <p>
+                <Link href="/settings#ai-consent">Manage External AI Consent in Settings</Link>
+              </p>
+            </div>
+          )}
         </div>
       )}
 
@@ -415,7 +457,11 @@ export function AISuggestionWorkflow({
               type="button"
               className="button"
               onClick={() => void handleExtractWithConsent()}
-              disabled={!consentChecked || busyStep !== null}
+              disabled={
+                !consentChecked ||
+                busyStep !== null ||
+                (consentCheck !== null && !consentCheck.satisfied)
+              }
             >
               {busyStep === "extract"
                 ? "Calling Gemini..."

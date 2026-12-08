@@ -2,22 +2,39 @@
 
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type ChangeEvent,
   type DragEvent,
 } from "react";
 import type { ResumeExtractionResponse } from "@pursue/contracts";
-import { ApiClientError, extractResumeFile } from "@/lib/api-client";
+import {
+  ApiClientError,
+  extractResumeFile,
+  getDocumentStorageCapabilities,
+  uploadResumeViaDocumentWorkflow,
+} from "@/lib/api-client";
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx"] as const;
 
 type UploadState =
   | { kind: "idle" }
-  | { kind: "processing"; filename: string }
-  | { kind: "success"; result: ResumeExtractionResponse }
-  | { kind: "error"; message: string; code: string; requestId?: string | null };
+  | {
+      kind: "processing";
+      filename: string;
+      stageLabel: string;
+      progressPercent: number | null;
+    }
+  | { kind: "success"; result: ResumeExtractionResponse; documentId?: string | null }
+  | {
+      kind: "error";
+      message: string;
+      code: string;
+      requestId?: string | null;
+      retryable?: boolean;
+    };
 
 function hasAllowedExtension(filename: string): boolean {
   const lower = filename.toLowerCase();
@@ -34,21 +51,50 @@ export interface ResumeUploadCardProps {
   activeProfileId?: string | null;
   onExtractionComplete?: (result: ResumeExtractionResponse) => void;
   onLinkExtractionToProfile?: (result: ResumeExtractionResponse) => Promise<void>;
+  isHostedMode?: boolean;
 }
 
 export function ResumeUploadCard({
   activeProfileId,
   onExtractionComplete,
   onLinkExtractionToProfile,
+  isHostedMode = false,
 }: ResumeUploadCardProps = {}) {
   const [state, setState] = useState<UploadState>({ kind: "idle" });
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFileInfo, setSelectedFileInfo] = useState<string | null>(null);
+  const [presignedSupported, setPresignedSupported] = useState<boolean | null>(null);
+  const [maxUploadBytes, setMaxUploadBytes] = useState<number>(MAX_FILE_SIZE_BYTES);
   const [linking, setLinking] = useState(false);
   const [linkFeedback, setLinkFeedback] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const lastFileRef = useRef<File | null>(null);
+
+  useEffect(() => {
+    if (!isHostedMode) {
+      setPresignedSupported(false);
+      return;
+    }
+    let cancelled = false;
+    getDocumentStorageCapabilities()
+      .then((caps) => {
+        if (!cancelled) {
+          setPresignedSupported(caps.presigned_supported);
+          if (caps.max_upload_size_bytes > 0) {
+            setMaxUploadBytes(caps.max_upload_size_bytes);
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPresignedSupported(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHostedMode]);
 
   const processFile = useCallback(async (file: File) => {
+    lastFileRef.current = file;
     setSelectedFileInfo(`${file.name} (${formatBytes(file.size)})`);
 
     if (!hasAllowedExtension(file.name)) {
@@ -56,6 +102,7 @@ export function ResumeUploadCard({
         kind: "error",
         code: "unsupported_file_type",
         message: "Unsupported file extension. Please select a PDF (.pdf) or DOCX (.docx) file.",
+        retryable: false,
       });
       return;
     }
@@ -65,23 +112,82 @@ export function ResumeUploadCard({
         kind: "error",
         code: "empty_file",
         message: "The selected file is empty (0 bytes).",
+        retryable: false,
       });
       return;
     }
 
-    if (file.size > MAX_FILE_SIZE_BYTES) {
+    if (file.size > maxUploadBytes) {
       setState({
         kind: "error",
         code: "file_too_large",
-        message: `File exceeds the 10 MB maximum limit (${formatBytes(file.size)}).`,
+        message: `File exceeds the ${formatBytes(maxUploadBytes)} maximum limit (${formatBytes(file.size)}).`,
+        retryable: false,
       });
       return;
     }
 
-    setState({ kind: "processing", filename: file.name });
+    setState({
+      kind: "processing",
+      filename: file.name,
+      stageLabel: isHostedMode
+        ? "Preparing private storage upload..."
+        : "Validating file signature and extracting text locally...",
+      progressPercent: null,
+    });
     setLinkFeedback(null);
 
     try {
+      let usePresigned = isHostedMode && presignedSupported === true;
+      if (isHostedMode && presignedSupported === null) {
+        try {
+          const caps = await getDocumentStorageCapabilities();
+          usePresigned = caps.presigned_supported;
+          setPresignedSupported(caps.presigned_supported);
+        } catch {
+          usePresigned = false;
+        }
+      }
+
+      if (usePresigned) {
+        const completed = await uploadResumeViaDocumentWorkflow(file, {
+          profileId: activeProfileId ?? null,
+          onStageChange: (stage) => {
+            setState((prev) =>
+              prev.kind !== "processing"
+                ? prev
+                : {
+                    ...prev,
+                    stageLabel:
+                      stage === "requesting_url"
+                        ? "Requesting short-lived private upload URL..."
+                        : stage === "uploading"
+                          ? "Uploading directly to encrypted private object storage..."
+                          : "Verifying checksum, extracting text, and archiving encrypted blob...",
+                  },
+            );
+          },
+          onProgress: (pct) => {
+            setState((prev) =>
+              prev.kind !== "processing" ? prev : { ...prev, progressPercent: pct },
+            );
+          },
+        });
+        if (!completed.extraction) {
+          throw new ApiClientError(
+            "Uploaded document succeeded but returned no resume extraction payload.",
+            { status: 500, code: "missing_extraction" },
+          );
+        }
+        setState({
+          kind: "success",
+          result: completed.extraction,
+          documentId: completed.document.document_id,
+        });
+        onExtractionComplete?.(completed.extraction);
+        return;
+      }
+
       const result = await extractResumeFile(file);
       setState({ kind: "success", result });
       onExtractionComplete?.(result);
@@ -92,17 +198,20 @@ export function ResumeUploadCard({
           code: err.code,
           message: err.message,
           requestId: err.requestId,
+          retryable: true,
         });
         return;
       }
       setState({
         kind: "error",
         code: "upload_failed",
-        message:
-          "Failed to communicate with the local backend during resume extraction.",
+        message: isHostedMode
+          ? "Failed to communicate with private storage or the PURSUE backend during resume ingestion."
+          : "Failed to communicate with the local backend during resume extraction.",
+        retryable: true,
       });
     }
-  }, [onExtractionComplete]);
+  }, [activeProfileId, isHostedMode, maxUploadBytes, onExtractionComplete, presignedSupported]);
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -166,12 +275,15 @@ export function ResumeUploadCard({
       <div className="card__header">
         <div>
           <h2 id="resume-upload-heading" className="card__title">
-            Local Resume Ingestion
+            {isHostedMode ? "Resume Ingestion" : "Local Resume Ingestion"}
           </h2>
           <p className="card__subtitle">
             Accepted formats: <strong>PDF (.pdf)</strong>,{" "}
             <strong>DOCX (.docx)</strong> &middot; Max size:{" "}
-            <strong>10 MB</strong> &middot; Processed locally only
+            <strong>10 MB</strong> &middot;{" "}
+            {isHostedMode
+              ? "Parsed inside your isolated workspace session"
+              : "Processed locally only"}
           </p>
         </div>
         <span className={badgeClass} role="status" aria-live="polite">
@@ -200,7 +312,9 @@ export function ResumeUploadCard({
         <p className="dropzone__hint">
           {selectedFileInfo
             ? `Selected: ${selectedFileInfo}`
-            : "Your resume is never uploaded to a cloud server or persisted to disk in this phase."}
+            : isHostedMode
+              ? "Files upload over a short-lived private link, never public, and are encrypted at rest."
+              : "Your resume is never uploaded to a public cloud server in local mode."}
         </p>
         <div className="dropzone__actions">
           <button
@@ -209,7 +323,7 @@ export function ResumeUploadCard({
             onClick={() => inputRef.current?.click()}
             disabled={state.kind === "processing"}
           >
-            {state.kind === "processing" ? "Extracting..." : "Select Resume File"}
+            {state.kind === "processing" ? "Uploading & Extracting..." : "Select Resume File"}
           </button>
           {state.kind !== "idle" && state.kind !== "processing" && (
             <button
@@ -224,18 +338,42 @@ export function ResumeUploadCard({
       </div>
 
       {state.kind === "processing" && (
-        <p className="muted status-note" role="status">
-          Validating file signature and extracting text locally for{" "}
-          <code>{state.filename}</code>...
-        </p>
+        <div className="status-note" role="status" aria-live="polite">
+          <p className="muted">
+            {state.stageLabel} (<code>{state.filename}</code>)
+            {state.progressPercent !== null ? ` — ${state.progressPercent}%` : ""}
+          </p>
+          {state.progressPercent !== null && (
+            <progress max={100} value={state.progressPercent} aria-label="Upload progress" />
+          )}
+        </div>
       )}
 
       {state.kind === "error" && (
         <div className="alert status-note" role="alert">
-          <p className="alert__title">Validation / Extraction Failed ({state.code})</p>
+          <p className="alert__title">
+            {state.code === "upload_intent_expired"
+              ? "Upload Link Expired"
+              : `Validation / Upload Failed (${state.code})`}
+          </p>
           <p className="alert__body">{state.message}</p>
           {state.requestId && (
             <p className="alert__meta">Request ID: {state.requestId}</p>
+          )}
+          {state.retryable && lastFileRef.current && (
+            <div className="card__actions">
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => {
+                  if (lastFileRef.current) {
+                    void processFile(lastFileRef.current);
+                  }
+                }}
+              >
+                Retry Upload with Fresh Link
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -308,7 +446,7 @@ export function ResumeUploadCard({
             {state.result.status === "OCR_REQUIRED" ? (
               <p className="muted">
                 No selectable text could be extracted. This PDF appears to require
-                OCR, which is not yet enabled in Phase 1 Task 2.
+                OCR, which is not currently enabled.
               </p>
             ) : state.result.extracted_text ? (
               <pre className="preview__content">{state.result.extracted_text}</pre>

@@ -8,6 +8,7 @@ from pursue_api.api.routes.discovery import _to_job_schema
 from pursue_api.api.routes.employers import _to_employer_summary, _to_verification_schema
 from pursue_api.api.routes.profiles import get_owner_id
 from pursue_api.api.schemas.ai import SuggestionPreviewResponseSchema
+from pursue_api.api.schemas.documents import DocumentDownloadUrlResponseSchema
 from pursue_api.api.schemas.applications import (
     AnswerQuestionRequest,
     ApplicationAIGenerateRequest,
@@ -31,6 +32,7 @@ from pursue_api.domain.application_service import (
     ApplicationPreparationService,
     HydratedApplicationPrepView,
 )
+from pursue_api.domain.resumes import sanitize_filename
 
 router = APIRouter(
     prefix="/api/v1/profiles/{profile_id}/applications", tags=["applications"]
@@ -142,6 +144,7 @@ def _to_prep_schema(
                 content_sha256=e.content_sha256,
                 byte_size=e.byte_size,
                 exported_at=e.exported_at,
+                document_id=e.document_id,
             )
             for e in view.exports
         ],
@@ -451,12 +454,77 @@ async def export_application_package(
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "markdown": "text/markdown; charset=utf-8",
     }[exp.export_format]
+    headers = {
+        "Content-Disposition": f'attachment; filename="{exp.filename}"',
+        "X-Export-ID": exp.export_id,
+        "X-Content-SHA256": exp.content_sha256,
+    }
+    if exp.document_id:
+        headers["X-Document-ID"] = exp.document_id
     return Response(
         content=raw_bytes,
         media_type=media_type,
-        headers={
-            "Content-Disposition": f'attachment; filename="{exp.filename}"',
-            "X-Export-ID": exp.export_id,
-            "X-Content-SHA256": exp.content_sha256,
-        },
+        headers=headers,
+    )
+
+
+@router.get(
+    "/{prep_id}/exports/{export_id}/download-url",
+    response_model=DocumentDownloadUrlResponseSchema,
+)
+async def get_export_download_url(
+    profile_id: str,
+    prep_id: str,
+    export_id: str,
+    owner_id: str = Depends(get_owner_id),
+    service: ApplicationPreparationService = Depends(get_application_service),
+) -> DocumentDownloadUrlResponseSchema:
+    result = service.get_export_download_url(
+        profile_id=profile_id,
+        prep_id=prep_id,
+        export_id=export_id,
+        owner_id=owner_id,
+    )
+    return DocumentDownloadUrlResponseSchema(
+        document_id=result.document.document_id,
+        filename=sanitize_filename(result.document.original_filename),
+        content_type=result.document.content_type,
+        download_url=result.download.url,
+        method="GET",
+        headers={},
+        expires_in_seconds=result.expires_in_seconds,
+    )
+
+
+@router.get("/{prep_id}/exports/{export_id}/download")
+async def download_exported_package(
+    profile_id: str,
+    prep_id: str,
+    export_id: str,
+    owner_id: str = Depends(get_owner_id),
+    service: ApplicationPreparationService = Depends(get_application_service),
+) -> Response:
+    exp, raw_bytes = service.get_export_download_bytes(
+        profile_id=profile_id,
+        prep_id=prep_id,
+        export_id=export_id,
+        owner_id=owner_id,
+    )
+    media_type = {
+        "pdf": "application/pdf",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "markdown": "text/markdown; charset=utf-8",
+    }[exp.export_format]
+    headers = {
+        "Content-Disposition": f'attachment; filename="{exp.filename}"',
+        "X-Export-ID": exp.export_id,
+        "X-Content-SHA256": exp.content_sha256,
+        "Cache-Control": "no-store",
+    }
+    if exp.document_id:
+        headers["X-Document-ID"] = exp.document_id
+    return Response(
+        content=raw_bytes,
+        media_type=media_type,
+        headers=headers,
     )

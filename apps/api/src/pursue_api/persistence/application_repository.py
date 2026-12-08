@@ -316,8 +316,8 @@ class SQLCipherApplicationRepository:
                 """
                 INSERT INTO application_exports (
                     id, prep_id, owner_id, resume_version_id, cover_letter_version_id,
-                    export_format, filename, content_sha256, byte_size, exported_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    export_format, filename, content_sha256, byte_size, exported_at, document_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     exp.export_id,
@@ -330,6 +330,7 @@ class SQLCipherApplicationRepository:
                     exp.content_sha256,
                     exp.byte_size,
                     exp.exported_at,
+                    exp.document_id,
                 ),
             )
         return exp
@@ -341,7 +342,7 @@ class SQLCipherApplicationRepository:
         rows = conn.execute(
             """
             SELECT id, prep_id, owner_id, resume_version_id, cover_letter_version_id,
-                   export_format, filename, content_sha256, byte_size, exported_at
+                   export_format, filename, content_sha256, byte_size, exported_at, document_id
             FROM application_exports
             WHERE prep_id = ? AND owner_id = ?
             ORDER BY exported_at DESC, rowid DESC;
@@ -360,9 +361,39 @@ class SQLCipherApplicationRepository:
                 content_sha256=str(r[7]),
                 byte_size=int(r[8]),
                 exported_at=str(r[9]),
+                document_id=str(r[10]) if r[10] is not None else None,
             )
             for r in rows
         ]
+
+    def get_export(
+        self, *, export_id: str, prep_id: str, owner_id: str
+    ) -> ApplicationExportRecord | None:
+        conn = self._boundary.get_connection()
+        r = conn.execute(
+            """
+            SELECT id, prep_id, owner_id, resume_version_id, cover_letter_version_id,
+                   export_format, filename, content_sha256, byte_size, exported_at, document_id
+            FROM application_exports
+            WHERE id = ? AND prep_id = ? AND owner_id = ?;
+            """,
+            (export_id, prep_id, owner_id),
+        ).fetchone()
+        if r is None:
+            return None
+        return ApplicationExportRecord(
+            export_id=str(r[0]),
+            prep_id=str(r[1]),
+            owner_id=str(r[2]),
+            resume_version_id=str(r[3]) if r[3] is not None else None,
+            cover_letter_version_id=str(r[4]) if r[4] is not None else None,
+            export_format=str(r[5]),  # type: ignore[arg-type]
+            filename=str(r[6]),
+            content_sha256=str(r[7]),
+            byte_size=int(r[8]),
+            exported_at=str(r[9]),
+            document_id=str(r[10]) if r[10] is not None else None,
+        )
 
     @staticmethod
     def _row_to_workspace(r: Any) -> ApplicationPrepWorkspaceRecord:
