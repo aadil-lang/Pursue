@@ -1,13 +1,9 @@
-"""Unit tests for P2-09B-02 Vercel OIDC JWKS verification and restricted diagnostic endpoint."""
+"""Unit tests for VercelOIDCJWKSVerifier and removal of the temporary P2-09B-02 diagnostic endpoint."""
 
 from __future__ import annotations
 
 import base64
-import io
-import json
-import logging
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,7 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from pursue_api.core.config import Settings
-from pursue_api.core.logging import JsonFormatter, SensitiveDataFilter
+from pursue_api.core.exceptions import HostedAuthenticationError
 from pursue_api.integrations.vercel_oidc_verifier import VercelOIDCJWKSVerifier
 from pursue_api.main import create_app
 
@@ -28,7 +24,7 @@ def _b64uint(value: int) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _generate_rsa_jwk_pair(kid: str = "vercel-test-kid-1") -> tuple[Any, dict[str, Any]]:
+def _generate_rsa_jwk_pair(kid: str = "mrk-test-kid") -> tuple[Any, dict[str, Any]]:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pub_nums = private_key.public_key().public_numbers()
     jwk_dict = {
@@ -53,13 +49,7 @@ def _mock_vercel_jwks_transport(
         url = str(request.url)
         requested_urls.append(url)
         if url == f"{issuer}/.well-known/openid-configuration":
-            return httpx.Response(
-                200,
-                json={
-                    "issuer": issuer,
-                    "jwks_uri": jwks_uri,
-                },
-            )
+            return httpx.Response(200, json={"issuer": issuer, "jwks_uri": jwks_uri})
         if url == jwks_uri:
             return httpx.Response(200, json={"keys": [jwk_dict]})
         return httpx.Response(404, json={"error": "not_found"})
@@ -70,10 +60,10 @@ def _mock_vercel_jwks_transport(
 def _signed_oidc_jwt(
     private_key: Any,
     *,
-    kid: str = "vercel-test-kid-1",
-    iss: str = "https://oidc.vercel.com/team-slug",
-    aud: str = "https://vercel.com/team-slug",
-    sub: str = "owner:team-slug:project:pursue-staging:environment:preview",
+    kid: str = "mrk-test-kid",
+    iss: str = "https://oidc.vercel.com/aadil-langs-projects",
+    aud: str = "https://vercel.com/aadil-langs-projects",
+    sub: str = "owner:aadil-langs-projects:project:pursue-staging:environment:preview",
     exp_offset_seconds: int = 7200,
     iat_offset_seconds: int = 0,
     extra_claims: dict[str, Any] | None = None,
@@ -92,51 +82,26 @@ def _signed_oidc_jwt(
     return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": kid})
 
 
-def test_diagnostic_endpoint_disabled_by_default(tmp_path: Path) -> None:
+def test_temporary_diagnostic_route_is_removed() -> None:
     app = create_app(
         Settings(
             _env_file=None,
             env="production",
             runtime_mode="vercel_staging",
             api_session_token=SecretStr("staging-operator-token-0123456789abcdef"),
-            admin_diagnostics_token=SecretStr("admin-diag-secret-0123456789abcdef"),
-            db_path=str(tmp_path / "unused.db"),
         )
     )
     with TestClient(app) as client:
         res = client.get(
             "/api/v1/internal/diagnostics/vercel-oidc",
-            headers={"Authorization": "Bearer admin-diag-secret-0123456789abcdef"},
+            headers={"Authorization": "Bearer staging-operator-token-0123456789abcdef"},
         )
         assert res.status_code == 404
 
 
-def test_diagnostic_endpoint_fails_closed_without_explicit_admin_secret() -> None:
-    # Even with diagnostics enabled, random in-memory vercel_staging token must NOT grant access.
-    app = create_app(
-        Settings(
-            _env_file=None,
-            env="production",
-            runtime_mode="vercel_staging",
-            enable_vercel_oidc_diagnostics=True,
-        )
-    )
-    with TestClient(app) as client:
-        minted = app.state.api_token_store.get_token()
-        assert minted is not None
-        res = client.get(
-            "/api/v1/internal/diagnostics/vercel-oidc",
-            headers={"Authorization": f"Bearer {minted.get_secret_value()}"},
-        )
-        assert res.status_code == 503
-        assert res.json()["error"]["code"] == "admin_access_not_configured"
-
-
-def test_diagnostic_endpoint_verifies_jwks_signature_and_sanitizes_output(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    priv_key, jwk_dict = _generate_rsa_jwk_pair(kid="vercel-k1")
-    issuer = "https://oidc.vercel.com/aadil-test-team"
+def test_vercel_oidc_jwks_verifier_verifies_team_claims_and_rejects_invalid_tokens() -> None:
+    priv_key, jwk_dict = _generate_rsa_jwk_pair(kid="mrk-test-kid")
+    issuer = "https://oidc.vercel.com/aadil-langs-projects"
     jwks_uri = f"{issuer}/.well-known/jwks"
     requested_urls: list[str] = []
 
@@ -150,152 +115,62 @@ def test_diagnostic_endpoint_verifies_jwks_signature_and_sanitizes_output(
             )
         )
     )
-    admin_secret = "admin-diag-secret-0123456789abcdef"
-    app = create_app(
-        Settings(
-            _env_file=None,
-            env="production",
-            runtime_mode="vercel_staging",
-            enable_vercel_oidc_diagnostics=True,
-            admin_diagnostics_token=SecretStr(admin_secret),
-            aws_oidc_audience="https://vercel.com/aadil-test-team",
-        )
-    )
-    app.state.vercel_oidc_jwks_verifier = verifier
-
-    token = _signed_oidc_jwt(
-        priv_key,
-        kid="vercel-k1",
-        iss=issuer,
-        aud="https://vercel.com/aadil-test-team",
-        sub="owner:aadil-test-team:project:pursue-staging:environment:preview",
-        exp_offset_seconds=3600,
-        extra_claims={
-            "project_id": "prj_test123",
-            "environment": "preview",
-            "unexpected_secret_like": "should-not-leak",
-        },
-    )
-    # Env var VERCEL_OIDC_TOKEN must NOT be used when header is absent.
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", token)
-
-    log_buf = io.StringIO()
-    log_handler = logging.StreamHandler(log_buf)
-    log_handler.setFormatter(JsonFormatter())
-    log_handler.addFilter(SensitiveDataFilter())
-    diag_logger = logging.getLogger("pursue_api.api.routes.internal_diagnostics")
-    orig_handlers = list(diag_logger.handlers)
-    orig_prop = diag_logger.propagate
-    diag_logger.handlers = [log_handler]
-    diag_logger.setLevel(logging.INFO)
-    diag_logger.propagate = False
-
     try:
-        with TestClient(app) as client:
-            # Missing auth rejected
-            unauth = client.get("/api/v1/internal/diagnostics/vercel-oidc")
-            assert unauth.status_code == 401
+        token = _signed_oidc_jwt(
+            priv_key,
+            kid="mrk-test-kid",
+            iss=issuer,
+            aud="https://vercel.com/aadil-langs-projects",
+            sub="owner:aadil-langs-projects:project:pursue-staging:environment:preview",
+            exp_offset_seconds=7200,
+            extra_claims={
+                "project": "pursue-staging",
+                "project_id": "prj_aruO40rfJIIw86Rra00DwPs4ZePp",
+                "owner": "aadil-langs-projects",
+                "owner_id": "team_EKquyI5JFFGRIzuQ9RYZYIdD",
+                "scope": "owner:aadil-langs-projects:project:pursue-staging:environment:preview",
+                "environment": "preview",
+            },
+        )
+        report = verifier.verify_token(
+            token,
+            expected_audience="https://vercel.com/aadil-langs-projects",
+        )
+        assert report.jwks_verified is True
+        assert report.signing_alg == "RS256"
+        assert report.signing_kid == "mrk-test-kid"
+        assert report.issuer == issuer
+        assert report.issuer_mode == "team"
+        assert report.audience == "https://vercel.com/aadil-langs-projects"
+        assert report.subject == "owner:aadil-langs-projects:project:pursue-staging:environment:preview"
+        assert report.observed_lifetime_seconds == 7200
+        assert report.configured_audience_matches is True
+        assert report.project_claims["project_id"] == "prj_aruO40rfJIIw86Rra00DwPs4ZePp"
+        assert report.environment_claims == {"environment": "preview"}
+        assert f"{issuer}/.well-known/jwks" in requested_urls
 
-            # Wrong bearer rejected
-            wrong_auth = client.get(
-                "/api/v1/internal/diagnostics/vercel-oidc",
-                headers={"Authorization": "Bearer wrong-admin-token"},
-            )
-            assert wrong_auth.status_code == 403
+        parts = token.split(".")
+        with pytest.raises(HostedAuthenticationError, match="signature verification failed"):
+            verifier.verify_token(f"{parts[0]}.{parts[1]}.tamperedSignatureXYZ")
 
-            # Query param rejected
-            q_reject = client.get(
-                f"/api/v1/internal/diagnostics/vercel-oidc?token={token}",
-                headers={"Authorization": f"Bearer {admin_secret}"},
-            )
-            assert q_reject.status_code == 400
+        expired_tok = _signed_oidc_jwt(
+            priv_key,
+            kid="mrk-test-kid",
+            iss=issuer,
+            exp_offset_seconds=-120,
+            iat_offset_seconds=-7320,
+        )
+        with pytest.raises(HostedAuthenticationError, match="expired"):
+            verifier.verify_token(expired_tok)
 
-            # Request without header fails even though VERCEL_OIDC_TOKEN env var exists
-            no_hdr = client.get(
-                "/api/v1/internal/diagnostics/vercel-oidc",
-                headers={"Authorization": f"Bearer {admin_secret}"},
-            )
-            assert no_hdr.status_code == 401
-            assert no_hdr.json()["error"]["code"] == "vercel_oidc_header_missing"
-
-            # Valid JWKS-signed header token succeeds and returns ONLY sanitized claims
-            ok_res = client.get(
-                "/api/v1/internal/diagnostics/vercel-oidc",
-                headers={
-                    "Authorization": f"Bearer {admin_secret}",
-                    "x-vercel-oidc-token": token,
-                },
-            )
-            assert ok_res.status_code == 200, ok_res.text
-            assert ok_res.headers.get("cache-control") == "no-store"
-            body = ok_res.json()
-            assert body["jwks_verified"] is True
-            assert body["signing_alg"] == "RS256"
-            assert body["signing_kid"] == "vercel-k1"
-            assert body["issuer"] == issuer
-            assert body["issuer_mode"] == "team"
-            assert body["audience"] == "https://vercel.com/aadil-test-team"
-            assert body["subject"] == "owner:aadil-test-team:project:pursue-staging:environment:preview"
-            assert body["observed_lifetime_seconds"] == 3600
-            assert body["project_claims"] == {"project_id": "prj_test123"}
-            assert body["environment_claims"] == {"environment": "preview"}
-            assert body["configured_audience_matches"] is True
-            assert token not in ok_res.text
-            assert "should-not-leak" not in ok_res.text
-            assert f"{issuer}/.well-known/jwks" in requested_urls
-
-            # Tampered token fails JWKS signature verification cleanly
-            parts = token.split(".")
-            tampered = f"{parts[0]}.{parts[1]}.tamperedSignatureXYZ"
-            bad_sig = client.get(
-                "/api/v1/internal/diagnostics/vercel-oidc",
-                headers={
-                    "Authorization": f"Bearer {admin_secret}",
-                    "x-vercel-oidc-token": tampered,
-                },
-            )
-            assert bad_sig.status_code == 401
-            assert bad_sig.json()["error"]["code"] == "vercel_oidc_signature_invalid"
-
-            # Expired token fails cleanly
-            expired_tok = _signed_oidc_jwt(
-                priv_key,
-                kid="vercel-k1",
-                iss=issuer,
-                exp_offset_seconds=-120,
-                iat_offset_seconds=-3720,
-            )
-            exp_res = client.get(
-                "/api/v1/internal/diagnostics/vercel-oidc",
-                headers={
-                    "Authorization": f"Bearer {admin_secret}",
-                    "x-vercel-oidc-token": expired_tok,
-                },
-            )
-            assert exp_res.status_code == 401
-            assert exp_res.json()["error"]["code"] == "vercel_oidc_expired"
-
-            # Non-Vercel issuer rejected BEFORE any HTTP fetch (SSRF guard)
-            before_calls = len(requested_urls)
-            evil_tok = _signed_oidc_jwt(
-                priv_key,
-                kid="vercel-k1",
-                iss="https://attacker.example.com",
-            )
-            ssrf_res = client.get(
-                "/api/v1/internal/diagnostics/vercel-oidc",
-                headers={
-                    "Authorization": f"Bearer {admin_secret}",
-                    "x-vercel-oidc-token": evil_tok,
-                },
-            )
-            assert ssrf_res.status_code == 401
-            assert ssrf_res.json()["error"]["code"] == "vercel_oidc_invalid_issuer"
-            assert len(requested_urls) == before_calls
-
-        assert token not in log_buf.getvalue()
-        assert admin_secret not in log_buf.getvalue()
+        before_calls = len(requested_urls)
+        evil_tok = _signed_oidc_jwt(
+            priv_key,
+            kid="mrk-test-kid",
+            iss="https://attacker.example.com",
+        )
+        with pytest.raises(HostedAuthenticationError, match="oidc.vercel.com"):
+            verifier.verify_token(evil_tok)
+        assert len(requested_urls) == before_calls
     finally:
-        diag_logger.handlers = orig_handlers
-        diag_logger.propagate = orig_prop
         verifier.close()

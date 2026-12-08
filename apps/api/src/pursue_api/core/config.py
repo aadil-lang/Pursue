@@ -76,8 +76,6 @@ class Settings(BaseSettings):
     vercel_oidc_token_env_var: str = Field(default="VERCEL_OIDC_TOKEN", min_length=1, max_length=128)
     aws_sts_duration_seconds: int = Field(default=900, ge=900, le=43200)
     aws_oidc_refresh_buffer_seconds: int = Field(default=300, ge=30, le=1800)
-    enable_vercel_oidc_diagnostics: bool = False
-    admin_diagnostics_token: SecretStr | None = None
 
     object_storage_provider: Literal["none", "local", "s3_compatible"] = "none"
     object_storage_bucket: str | None = None

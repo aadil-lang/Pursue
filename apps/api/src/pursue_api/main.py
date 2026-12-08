@@ -23,7 +23,6 @@ from pursue_api.api.routes.discovery import router as discovery_router
 from pursue_api.api.routes.documents import router as documents_router
 from pursue_api.api.routes.employers import router as employers_router
 from pursue_api.api.routes.health import router as health_router
-from pursue_api.api.routes.internal_diagnostics import router as internal_diagnostics_router
 from pursue_api.api.routes.interviews import router as interviews_router
 from pursue_api.api.routes.profiles import router as profiles_router
 from pursue_api.api.routes.relevance import router as relevance_router
@@ -93,7 +92,6 @@ from pursue_api.integrations.kms import (
     build_hosted_aws_credential_provider,
     select_kms_provider,
 )
-from pursue_api.integrations.vercel_oidc_verifier import VercelOIDCJWKSVerifier
 from pursue_api.integrations.storage import (
     ObjectStorageProvider,
     select_object_storage,
@@ -539,8 +537,6 @@ def create_app(
                 resolved_key_manager.cache.clear()
             if resolved_oidc_verifier is not None and oidc_token_verifier is None:
                 resolved_oidc_verifier.close()
-            if getattr(app.state, "vercel_oidc_jwks_verifier", None) is not None:
-                app.state.vercel_oidc_jwks_verifier.close()
             if (
                 resolved_object_storage is not None
                 and object_storage is None
@@ -590,7 +586,6 @@ def create_app(
     app.state.auth_repository = resolved_auth_repository
     app.state.oidc_provider_config = resolved_oidc_config
     app.state.oidc_token_verifier = resolved_oidc_verifier
-    app.state.vercel_oidc_jwks_verifier = VercelOIDCJWKSVerifier()
 
     effective_origins = resolved_settings.effective_cors_origins()
     hosted_auth_active = resolved_settings.runtime_mode == "hosted_postgres"
@@ -651,10 +646,6 @@ def create_app(
                 request.url.path in ("/api/v1/workflows/cron/tick", "/api/v1/workflows/cleanup/run")
                 and request.method in ("GET", "POST")
             )
-            is_internal_diagnostics_route = (
-                request.url.path == "/api/v1/internal/diagnostics/vercel-oidc"
-                and request.method == "GET"
-            )
             authenticated_tenant_id: str | None = None
             rate_decision: RateLimitDecision | None = None
 
@@ -663,7 +654,6 @@ def create_app(
                 and not is_public_health
                 and not is_public_oidc_redirect
                 and not is_cron_tick_route
-                and not is_internal_diagnostics_route
             ):
                 if hosted_auth_active:
                     if resolved_auth_repository is None:
@@ -840,7 +830,6 @@ def create_app(
 
     register_exception_handlers(app)
     app.include_router(health_router)
-    app.include_router(internal_diagnostics_router)
     app.include_router(auth_router)
     app.include_router(account_router)
     app.include_router(documents_router)

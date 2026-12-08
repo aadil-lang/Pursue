@@ -164,8 +164,6 @@ def classify_rate_limited_request(method: str, path: str) -> RateLimitClass | No
         return "auth"
     if path.startswith("/api/v1/account/"):
         return "auth"
-    if path.startswith("/api/v1/internal/diagnostics/"):
-        return "auth"
     if upper_method == "POST" and (
         path.startswith("/api/v1/ai/")
         or "/ai/" in path
