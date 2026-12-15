@@ -144,7 +144,6 @@ class PostgresStorageBoundary:
             "row_factory": dict_row,
             "connect_timeout": max(1, int(self._connect_timeout_seconds)),
             "prepare_threshold": 5 if self._prepare_statements else None,
-            "options": f"-c statement_timeout={int(self._statement_timeout_ms)}",
         }
         if not self._dsn_has_sslmode and self._sslmode:
             kwargs["sslmode"] = self._sslmode
@@ -272,6 +271,10 @@ class PostgresStorageBoundary:
                 conn.rollback()
             with conn.transaction():
                 conn.execute(
+                    "SELECT set_config('statement_timeout', %s, true);",
+                    (str(max(100, int(self._statement_timeout_ms))),),
+                )
+                conn.execute(
                     "SELECT set_config('app.current_tenant_id', %s, true);",
                     (str(principal.tenant_id),),
                 )
@@ -290,6 +293,10 @@ class PostgresStorageBoundary:
             if not conn.autocommit:
                 conn.rollback()
             with conn.transaction():
+                conn.execute(
+                    "SELECT set_config('statement_timeout', %s, true);",
+                    (str(max(100, int(self._statement_timeout_ms))),),
+                )
                 conn.execute("SELECT set_config('app.current_tenant_id', '', true);")
                 if read_only:
                     conn.execute("SET LOCAL TRANSACTION READ ONLY;")
