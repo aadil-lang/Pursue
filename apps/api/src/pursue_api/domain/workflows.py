@@ -286,6 +286,7 @@ class DurableWorkflowEngine:
         backoff_max_seconds: float = 900.0,
         cron_batch_size: int = 10,
         step_budget_seconds: float = 45.0,
+        invocation_budget_seconds: float = 210.0,
     ) -> None:
         self._repository = repository
         self._candidate_service = candidate_service
@@ -304,6 +305,7 @@ class DurableWorkflowEngine:
         self._backoff_max_seconds = backoff_max_seconds
         self._cron_batch_size = cron_batch_size
         self._step_budget_seconds = step_budget_seconds
+        self._invocation_budget_seconds = max(5.0, float(invocation_budget_seconds))
 
     def set_maintenance_services(
         self,
@@ -541,6 +543,7 @@ class DurableWorkflowEngine:
         partial_warnings: list[str] = []
         ctx: dict[str, Any] = dict(claimed.input_refs)
         summary_acc: dict[str, Any] = dict(claimed.result_summary)
+        invocation_deadline = time.monotonic() + self._invocation_budget_seconds
 
         # Hydrate context from any previously completed steps so resume skips duplicate work cleanly.
         for prev_step in claimed.steps:
@@ -564,6 +567,24 @@ class DurableWorkflowEngine:
         for step in claimed.steps:
             if step.status in ("completed", "skipped"):
                 continue
+
+            if executed_steps and time.monotonic() >= invocation_deadline:
+                if partial_warnings:
+                    summary_acc["warnings"] = partial_warnings[:20]
+                yielded = self._repository.yield_at_checkpoint(
+                    workflow_id=claimed.workflow_id,
+                    owner_id=claimed.owner_id,
+                    lease_token=lease_token,
+                    result_summary=summary_acc,
+                    principal=principal,
+                )
+                return WorkflowExecutionResult(
+                    claimed=True,
+                    workflow=yielded,
+                    executed_steps=executed_steps,
+                    skipped_completed_steps=skipped_completed,
+                    partial_warnings=partial_warnings,
+                )
 
             if self._repository.is_cancel_requested(
                 workflow_id=claimed.workflow_id,
@@ -658,6 +679,14 @@ class DurableWorkflowEngine:
                     lease_token=lease_token,
                     output_summary=step_output,
                     skipped=False,
+                    principal=principal,
+                )
+                self._repository.renew_lease(
+                    workflow_id=claimed.workflow_id,
+                    owner_id=claimed.owner_id,
+                    lease_token=lease_token,
+                    lease_seconds=self._lease_seconds,
+                    current_step=step.step_name,
                     principal=principal,
                 )
             except Exception as exc:

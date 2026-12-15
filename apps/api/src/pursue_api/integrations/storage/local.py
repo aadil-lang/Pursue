@@ -73,7 +73,7 @@ class LocalFileObjectStorage:
         expires_in_seconds: int,
     ) -> PresignedUploadInstruction:
         raise ObjectStorageUnavailableError(
-            "Presigned direct uploads are only available with hosted S3-compatible object storage."
+            "Presigned direct uploads are not enabled for local filesystem storage."
         )
 
     def generate_presigned_download(
@@ -85,7 +85,7 @@ class LocalFileObjectStorage:
         expires_in_seconds: int,
     ) -> PresignedDownloadInstruction:
         raise ObjectStorageUnavailableError(
-            "Presigned download URLs are only available with hosted S3-compatible object storage."
+            "Presigned download URLs are not enabled for local filesystem storage."
         )
 
     def put_object(

@@ -34,8 +34,7 @@ from pursue_api.core.exceptions import (
 from pursue_api.core.logging import SensitiveDataFilter
 from pursue_api.core.principal import TrustedTenantPrincipal
 from pursue_api.integrations.kms import (
-    AWSKMSProvider,
-    GCPCloudKMSProvider,
+    EnvKeyringKMSProvider,
     LocalKMSEmulator,
     select_kms_provider,
 )
@@ -167,7 +166,7 @@ def _create_tenant_row(boundary: PostgresStorageBoundary, principal: TrustedTena
 # ---------------------------------------------------------------------------
 
 
-def test_kms_emulator_production_gate_and_cloud_kms_validation() -> None:
+def test_kms_emulator_production_gate_and_env_keyring_validation() -> None:
     with pytest.raises(ConfigurationError, match="forbidden"):
         LocalKMSEmulator(env="production")
 
@@ -182,7 +181,7 @@ def test_kms_emulator_production_gate_and_cloud_kms_validation() -> None:
         Settings(
             _env_file=None,
             env="production",
-            kms_provider="aws_kms",
+            kms_provider="env_keyring",
         )
 
     settings = Settings(
@@ -196,16 +195,16 @@ def test_kms_emulator_production_gate_and_cloud_kms_validation() -> None:
     assert isinstance(provider, LocalKMSEmulator)
     assert provider.provider_name == "local_kms_emulator"
 
-    # AWS KMS missing boto3 fails closed when used
-    aws_provider = AWSKMSProvider(
-        key_id="arn:aws:kms:us-east-1:123456789012:key/test",
-        region_name="us-east-1",
+    env_settings = Settings(
+        _env_file=None,
+        env="production",
+        kms_provider="env_keyring",
+        master_encryption_keys=SecretStr("v1:" + ("a" * 64)),
+        master_encryption_active_key_version="v1",
     )
-    with pytest.raises(ConfigurationError, match="boto3"):
-        aws_provider.wrap_dek(
-            plaintext_dek=os.urandom(32),
-            encryption_context={"tenant_id": str(uuid.uuid4())},
-        )
+    env_provider = select_kms_provider(env_settings)
+    assert isinstance(env_provider, EnvKeyringKMSProvider)
+    assert env_provider.provider_name == "env_keyring"
 
 
 def test_local_kms_emulator_wrap_unwrap_aad_rotation_and_outage() -> None:
@@ -245,67 +244,32 @@ def test_local_kms_emulator_wrap_unwrap_aad_rotation_and_outage() -> None:
         kms.unwrap_dek(wrapped_dek=wrapped.wrapped_dek, encryption_context=ctx_a)
 
 
-def test_gcp_cloud_kms_wire_protocol_and_outage_handling() -> None:
+def test_env_keyring_kms_provider_selection_and_rotation_integration() -> None:
+    key_v1 = "a" * 64
+    key_v2 = "b" * 64
     dek = os.urandom(32)
-    backing_kms = LocalKMSEmulator(env="test", key_id="gcp-wire-test")
-    captured_requests: list[tuple[str, dict]] = []
-    key_path = "projects/pursue/locations/us-east1/keyRings/main/cryptoKeys/candidate-kek"
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["Authorization"] == "Bearer fake-gcp-access-token"
-        body = json.loads(request.content.decode("utf-8"))
-        captured_requests.append((str(request.url), body))
-        if str(request.url).endswith(":encrypt"):
-            pt = base64.b64decode(body["plaintext"])
-            aad_json = json.loads(base64.b64decode(body["additionalAuthenticatedData"]).decode("utf-8"))
-            res = backing_kms.wrap_dek(plaintext_dek=pt, encryption_context=aad_json)
-            return httpx.Response(
-                200,
-                json={
-                    "name": f"{key_path}/cryptoKeyVersions/3",
-                    "ciphertext": base64.b64encode(res.wrapped_dek).decode("ascii"),
-                },
-            )
-        if str(request.url).endswith(":decrypt"):
-            ct = base64.b64decode(body["ciphertext"])
-            aad_json = json.loads(base64.b64decode(body["additionalAuthenticatedData"]).decode("utf-8"))
-            try:
-                pt, _ = backing_kms.unwrap_dek(wrapped_dek=ct, encryption_context=aad_json)
-            except KMSDecryptionError:
-                return httpx.Response(400, json={"error": {"message": "Decryption failed"}})
-            return httpx.Response(
-                200,
-                json={
-                    "plaintext": base64.b64encode(pt).decode("ascii"),
-                    "usedPrimary": True,
-                },
-            )
-        return httpx.Response(404)
-
-    gcp = GCPCloudKMSProvider(
-        key_name=key_path,
-        transport=httpx.MockTransport(_handler),
-        token_supplier=lambda: "fake-gcp-access-token",
-    )
     ctx = {"tenant_id": str(uuid.uuid4()), "purpose": "candidate_dek", "key_version": "1"}
-    wrapped = gcp.wrap_dek(plaintext_dek=dek, encryption_context=ctx)
-    assert wrapped.kms_key_version == f"{key_path}/cryptoKeyVersions/3"
-    unwrapped, _ = gcp.unwrap_dek(wrapped_dek=wrapped.wrapped_dek, encryption_context=ctx)
-    assert unwrapped == dek
 
+    kms_v1 = EnvKeyringKMSProvider(
+        keys_spec=f"v1:{key_v1}",
+        active_key_version="v1",
+    )
+    wrapped = kms_v1.wrap_dek(plaintext_dek=dek, encryption_context=ctx)
+    assert wrapped.kms_provider == "env_keyring"
+    assert wrapped.kms_key_version == "v1"
+
+    kms_rotated = EnvKeyringKMSProvider(
+        keys_spec=f"v1:{key_v1},v2:{key_v2}",
+        active_key_version="v2",
+    )
+    unwrapped, used_ver = kms_rotated.unwrap_dek(wrapped_dek=wrapped.wrapped_dek, encryption_context=ctx)
+    assert unwrapped == dek
+    assert used_ver == "v1"
     with pytest.raises(KMSDecryptionError):
-        gcp.unwrap_dek(
+        kms_rotated.unwrap_dek(
             wrapped_dek=wrapped.wrapped_dek,
             encryption_context={"tenant_id": str(uuid.uuid4()), "purpose": "candidate_dek"},
         )
-
-    outage_gcp = GCPCloudKMSProvider(
-        key_name=key_path,
-        transport=httpx.MockTransport(lambda req: httpx.Response(503)),
-        token_supplier=lambda: "fake-gcp-access-token",
-    )
-    with pytest.raises(KMSUnavailableError):
-        outage_gcp.wrap_dek(plaintext_dek=dek, encryption_context=ctx)
 
 
 def test_secret_redaction_covers_dek_kek_and_plaintext() -> None:

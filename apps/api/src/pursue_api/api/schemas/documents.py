@@ -20,7 +20,7 @@ class DocumentStorageCapabilitiesResponseSchema(BaseModel):
 
     configured: bool
     presigned_supported: bool
-    provider: Literal["none", "local_filesystem", "s3_compatible"]
+    provider: Literal["none", "local_filesystem", "vercel_blob"]
     max_upload_size_bytes: int
 
 

@@ -264,6 +264,9 @@ def test_postgres_migrations_upgrade_downgrade_and_reapply(
     postgres_cluster: tuple[str, str],
 ) -> None:
     admin_dsn, _ = postgres_cluster
+    assert current_postgres_revision(admin_dsn) == "0010_aws_free_providers"
+
+    downgrade_postgres(admin_dsn, revision="0009_security_ops_hardening")
     assert current_postgres_revision(admin_dsn) == "0009_security_ops_hardening"
 
     downgrade_postgres(admin_dsn, revision="0008_durable_workflows")
@@ -315,7 +318,7 @@ def test_postgres_migrations_upgrade_downgrade_and_reapply(
         assert conn.execute("SELECT to_regclass('public.public_jobs');").fetchone()[0] is None
 
     upgrade_postgres_head(admin_dsn)
-    assert current_postgres_revision(admin_dsn) == "0009_security_ops_hardening"
+    assert current_postgres_revision(admin_dsn) == "0010_aws_free_providers"
     with psycopg.connect(admin_dsn) as conn:
         conn.execute(f"ALTER ROLE pursue_app WITH LOGIN PASSWORD '{APP_ROLE_PASSWORD}';")
         conn.commit()

@@ -82,14 +82,8 @@ from pursue_api.integrations.discovery.http_client import DiscoveryHttpClient
 from pursue_api.integrations.employer_research.official_website import (
     OfficialWebsiteResearchProvider,
 )
-from pursue_api.integrations.aws_credentials import (
-    AWSCredentialProvider,
-    current_vercel_oidc_token_ctx,
-    is_aws_s3_endpoint,
-)
 from pursue_api.integrations.kms import (
     KMSProvider,
-    build_hosted_aws_credential_provider,
     select_kms_provider,
 )
 from pursue_api.integrations.storage import (
@@ -138,7 +132,6 @@ def create_app(
     ai_credential_store: AICredentialStore | None = None,
     api_token_store: APISessionTokenStore | None = None,
     kms_provider: KMSProvider | None = None,
-    aws_credential_provider: AWSCredentialProvider | None = None,
     object_storage: ObjectStorageProvider | None = None,
     resume_service: ResumeIngestionService | None = None,
     candidate_service: CandidateProfileService | None = None,
@@ -164,30 +157,7 @@ def create_app(
             key_provider=resolved_key_provider,
         )
 
-    shared_aws_credential_provider: AWSCredentialProvider | None = aws_credential_provider
-    if shared_aws_credential_provider is None and (
-        resolved_settings.uses_hosted_aws_kms()
-        or resolved_settings.uses_hosted_aws_s3()
-        or (
-            resolved_settings.aws_role_arn is not None
-            and bool(resolved_settings.aws_role_arn.strip())
-            and (
-                resolved_settings.kms_provider == "aws_kms"
-                or (
-                    resolved_settings.object_storage_provider == "s3_compatible"
-                    and is_aws_s3_endpoint(resolved_settings.object_storage_endpoint)
-                )
-            )
-        )
-    ):
-        shared_aws_credential_provider = build_hosted_aws_credential_provider(
-            resolved_settings
-        )
-
-    resolved_kms_provider = kms_provider or select_kms_provider(
-        resolved_settings,
-        aws_credential_provider=shared_aws_credential_provider,
-    )
+    resolved_kms_provider = kms_provider or select_kms_provider(resolved_settings)
     resolved_key_manager: TenantKeyManager | None = None
     resolved_envelope_service: EnvelopeEncryptionService | None = None
     resolved_auth_repository: PostgresAuthRepository | None = None
@@ -367,6 +337,7 @@ def create_app(
         backoff_max_seconds=resolved_settings.workflow_backoff_max_seconds,
         cron_batch_size=resolved_settings.workflow_cron_batch_size,
         step_budget_seconds=resolved_settings.workflow_step_budget_seconds,
+        invocation_budget_seconds=resolved_settings.workflow_invocation_budget_seconds,
     )
     resolved_coordinator.set_workflow_engine(
         resolved_workflow_engine, durable_mode=is_postgres_mode
@@ -388,10 +359,7 @@ def create_app(
     resolved_object_storage = (
         object_storage
         if object_storage is not None
-        else select_object_storage(
-            resolved_settings,
-            aws_credential_provider=shared_aws_credential_provider,
-        )
+        else select_object_storage(resolved_settings)
     )
     document_repo = (
         PostgresDocumentRepository(db_boundary, resolved_envelope_service)  # type: ignore[arg-type]
@@ -420,8 +388,8 @@ def create_app(
             )
 
     resolved_bucket_name = (
-        resolved_settings.object_storage_bucket or "local"
-        if resolved_settings.object_storage_provider == "s3_compatible"
+        "vercel-blob"
+        if resolved_settings.object_storage_provider == "vercel_blob"
         else "local"
     )
     resolved_document_service = DocumentStorageService(
@@ -535,6 +503,12 @@ def create_app(
             await discovery_scheduler.stop()
             if resolved_key_manager is not None:
                 resolved_key_manager.cache.clear()
+            if (
+                resolved_kms_provider is not None
+                and kms_provider is None
+                and hasattr(resolved_kms_provider, "close")
+            ):
+                resolved_kms_provider.close()
             if resolved_oidc_verifier is not None and oidc_token_verifier is None:
                 resolved_oidc_verifier.close()
             if (
@@ -553,7 +527,6 @@ def create_app(
     )
     app.state.settings = resolved_settings
     app.state.database = db_boundary
-    app.state.aws_credential_provider = shared_aws_credential_provider
     app.state.kms_provider = resolved_kms_provider
     app.state.tenant_key_manager = resolved_key_manager
     app.state.envelope_encryption_service = resolved_envelope_service
@@ -595,18 +568,12 @@ def create_app(
         incoming_request_id = request.headers.get("X-Request-ID", "").strip()
         request_id = incoming_request_id[:64] if incoming_request_id else str(uuid.uuid4())
         request.state.request_id = request_id
-        token = request_id_ctx.set(request_id)
-        principal_token = current_tenant_principal_ctx.set(None)
-        raw_vercel_oidc_token = request.headers.get(
-            resolved_settings.vercel_oidc_token_header
-        )
-        oidc_token_ctx_handle = current_vercel_oidc_token_ctx.set(
-            raw_vercel_oidc_token.strip()
-            if isinstance(raw_vercel_oidc_token, str) and raw_vercel_oidc_token.strip()
-            else None
-        )
+        token = None
+        principal_token = None
         start = time.perf_counter()
         try:
+            token = request_id_ctx.set(request_id)
+            principal_token = current_tenant_principal_ctx.set(None)
             allow_oidc_nav = (
                 hosted_auth_active
                 and request.method == "GET"
@@ -796,9 +763,10 @@ def create_app(
             )
             raise
         finally:
-            current_vercel_oidc_token_ctx.reset(oidc_token_ctx_handle)
-            current_tenant_principal_ctx.reset(principal_token)
-            request_id_ctx.reset(token)
+            if principal_token is not None:
+                current_tenant_principal_ctx.reset(principal_token)
+            if token is not None:
+                request_id_ctx.reset(token)
 
         duration_ms = round((time.perf_counter() - start) * 1000, 2)
         response.headers["X-Request-ID"] = request_id
@@ -819,13 +787,22 @@ def create_app(
         allow_origins=effective_origins,
         allow_credentials=hosted_auth_active,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=[
-            "Content-Type",
-            "Authorization",
-            "X-CSRF-Token",
-            "X-Request-ID",
-            "X-Owner-ID",
-        ],
+        allow_headers=(
+            [
+                "Content-Type",
+                "Authorization",
+                "X-CSRF-Token",
+                "X-Request-ID",
+            ]
+            if hosted_auth_active
+            else [
+                "Content-Type",
+                "Authorization",
+                "X-CSRF-Token",
+                "X-Request-ID",
+                "X-Owner-ID",
+            ]
+        ),
     )
 
     register_exception_handlers(app)

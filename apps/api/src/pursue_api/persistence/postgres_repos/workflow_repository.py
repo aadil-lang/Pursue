@@ -592,6 +592,48 @@ class PostgresWorkflowRepository(PostgresTenantRepositoryBase):
                 raise DomainValidationError("Workflow lease mismatch when completing workflow.")
             return self._hydrate_workflow(conn, row)
 
+    def yield_at_checkpoint(
+        self,
+        *,
+        workflow_id: str,
+        owner_id: str,
+        lease_token: str,
+        result_summary: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        principal: TrustedTenantPrincipal | None = None,
+    ) -> WorkflowRunRecord:
+        resolved = self._resolve_principal(principal=principal, expected_owner_id=owner_id)
+        wf_uuid = parse_uuid(workflow_id, resource="Workflow run")
+        tok_uuid = parse_uuid(lease_token, resource="Workflow lease")
+        current = now or now_utc()
+        with self._storage.tenant_transaction(resolved) as conn:
+            row = conn.execute(
+                """
+                UPDATE workflow_runs
+                SET status = 'retrying',
+                    next_retry_at = %s,
+                    attempt_count = GREATEST(0, attempt_count - 1),
+                    lease_token = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    result_summary_json = COALESCE(%s::jsonb, result_summary_json),
+                    updated_at = %s
+                WHERE id = %s AND tenant_id = %s AND lease_token = %s
+                RETURNING *;
+                """,
+                (
+                    current,
+                    json.dumps(result_summary) if result_summary is not None else None,
+                    current,
+                    wf_uuid,
+                    resolved.tenant_id,
+                    tok_uuid,
+                ),
+            ).fetchone()
+            if row is None:
+                raise DomainValidationError("Workflow lease mismatch when yielding at checkpoint.")
+            return self._hydrate_workflow(conn, row)
+
     def fail_or_schedule_retry(
         self,
         *,

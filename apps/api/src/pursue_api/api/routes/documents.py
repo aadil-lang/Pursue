@@ -2,9 +2,25 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from collections.abc import Iterator
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.responses import StreamingResponse
 
 from pursue_api.api.routes.profiles import get_owner_id
+from pursue_api.api.routes.resumes import (
+    enforce_http_upload_content_length,
+    iter_upload_chunks,
+)
 from pursue_api.api.schemas.documents import (
     CompleteDocumentUploadRequest,
     CompleteDocumentUploadResponseSchema,
@@ -102,6 +118,38 @@ async def get_document_storage_capabilities(
         presigned_supported=service.presigned_supported,
         provider=provider_name,
         max_upload_size_bytes=service.max_upload_size_bytes,
+    )
+
+
+@router.post(
+    "/upload",
+    response_model=CompleteDocumentUploadResponseSchema,
+    status_code=status.HTTP_201_CREATED,
+    summary="Direct authenticated upload, extraction, AES-256-GCM encryption, and private Blob archival",
+)
+async def upload_document_direct(
+    request: Request,
+    file: UploadFile = File(...),
+    profile_id: str | None = Form(default=None),
+    document_kind: DocumentKind = Form(default="resume_source"),
+    owner_id: str = Depends(get_owner_id),
+    service: DocumentStorageService = Depends(get_document_service),
+) -> CompleteDocumentUploadResponseSchema:
+    enforce_http_upload_content_length(request, service.max_upload_size_bytes)
+    try:
+        record = await service.upload_and_extract_document(
+            owner_id=owner_id,
+            raw_filename=file.filename,
+            content_type=file.content_type,
+            chunks=iter_upload_chunks(file),
+            profile_id=profile_id,
+            document_kind=document_kind,
+        )
+    finally:
+        await file.close()
+    return CompleteDocumentUploadResponseSchema(
+        document=_to_document_schema(record),
+        extraction=_to_extraction_schema(record),
     )
 
 
@@ -218,22 +266,29 @@ async def get_document_download_url(
     )
 
 
+def _iter_byte_chunks(raw_bytes: bytes, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+    view = memoryview(raw_bytes)
+    for offset in range(0, len(view), chunk_size):
+        yield bytes(view[offset : offset + chunk_size])
+
+
 @router.get("/{document_id}/download")
 async def download_document_binary(
     document_id: str,
     owner_id: str = Depends(get_owner_id),
     service: DocumentStorageService = Depends(get_document_service),
-) -> Response:
+) -> StreamingResponse:
     record, raw_bytes = service.get_download_bytes(
         document_id=document_id,
         owner_id=owner_id,
     )
     safe_name = sanitize_filename(record.original_filename)
-    return Response(
-        content=raw_bytes,
+    return StreamingResponse(
+        _iter_byte_chunks(raw_bytes),
         media_type=record.content_type,
         headers={
             "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Content-Length": str(len(raw_bytes)),
             "X-Document-ID": record.document_id,
             "X-Content-SHA256": record.actual_sha256 or "",
             "Cache-Control": "no-store",

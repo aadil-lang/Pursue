@@ -658,3 +658,64 @@ def test_hosted_consent_revocation_between_enqueue_and_execution_and_cancel(
         )
         assert cancel_res.status_code == 200
         assert cancel_res.json()["status"] == "cancelled"
+
+
+@pytest.mark.postgres_integration
+def test_hosted_crawl_returns_202_and_budget_yield_resumes_from_checkpoint(
+    postgres_cluster: tuple[str, str],
+) -> None:
+    _, app_dsn = postgres_cluster
+    settings = _hosted_p207_settings(app_dsn).model_copy(
+        update={
+            "kms_provider": "env_keyring",
+            "master_encryption_keys": SecretStr("v1:" + ("a" * 64)),
+            "master_encryption_active_key_version": "v1",
+            "object_storage_provider": "vercel_blob",
+            "blob_read_write_token": SecretStr("vercel_blob_rw_teststore_secret0123"),
+            "oidc_issuer": "https://accounts.google.com",
+        }
+    )
+    app = create_app(settings)
+    adapter = _CountingFakeAdapter("YieldCo")
+
+    with TestClient(app) as client:
+        sess = _seed_tenant(
+            app,
+            subject="p207-yield-user",
+            email="yield@example.test",
+            name="Yield Tester",
+        )
+        headers = _auth_headers(
+            client, settings.effective_session_cookie_name(), sess.raw_session_token
+        )
+        _, source_id = _seed_profile_and_source(
+            app, headers=headers, client=client, source_slug="yieldco", adapter=adapter
+        )
+        app.state.workflow_engine._invocation_budget_seconds = 0.0  # noqa: SLF001
+
+        # POST /crawl in hosted_postgres persists workflow and accepts with HTTP 202
+        crawl_resp = client.post(
+            f"/api/v1/discovery/sources/{source_id}/crawl",
+            headers=headers,
+        )
+        assert crawl_resp.status_code == 202, crawl_resp.text
+        accepted = crawl_resp.json()
+        assert accepted["accepted"] is True
+        wf_id = accepted["workflow_id"]
+
+        # With invocation_budget_seconds=0.0, engine yields cleanly to 'retrying' (due immediately, attempt_count=0) while preserving checkpoints
+        wf_state = client.get(f"/api/v1/workflows/{wf_id}", headers=headers)
+        assert wf_state.status_code == 200
+        wf_json = wf_state.json()
+        assert wf_json["status"] == "retrying"
+        assert wf_json["attempt_count"] == 0
+        assert wf_json["steps"][0]["status"] == "completed"
+        assert wf_json["steps"][1]["status"] == "pending"
+
+        # Restore normal budget -> resuming completes remaining steps from checkpoint without re-crawling step 1
+        app.state.workflow_engine._invocation_budget_seconds = 60.0  # noqa: SLF001
+        resumed = client.post(f"/api/v1/workflows/{wf_id}/resume", headers=headers)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["status"] == "completed"
+        assert all(step["status"] == "completed" for step in resumed.json()["steps"])
+        assert app.state.discovery_service._adapters["greenhouse"].calls == 1  # noqa: SLF001

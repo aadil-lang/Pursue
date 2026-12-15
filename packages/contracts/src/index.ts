@@ -485,6 +485,16 @@ export interface CrawlRunResponse {
   error_message: string | null;
 }
 
+export interface CrawlTriggerAcceptedResponse {
+  accepted: true;
+  workflow_id: string;
+  source_id: string;
+  workflow_kind: string;
+  status: WorkflowStatus;
+  deduplicated: boolean;
+  crawl_run_id: string | null;
+}
+
 export interface DiscoveredJobResponse {
   job_id: string;
   owner_id: string;
@@ -1549,7 +1559,7 @@ export type DocumentUploadState =
 export type ObjectStorageProviderName =
   | "none"
   | "local_filesystem"
-  | "s3_compatible";
+  | "vercel_blob";
 
 export interface DocumentStorageCapabilitiesResponse {
   configured: boolean;

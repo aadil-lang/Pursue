@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.responses import StreamingResponse
 
 from pursue_api.api.routes.discovery import _to_job_schema
+from pursue_api.api.routes.documents import _iter_byte_chunks
 from pursue_api.api.routes.employers import _to_employer_summary, _to_verification_schema
 from pursue_api.api.routes.profiles import get_owner_id
 from pursue_api.api.schemas.ai import SuggestionPreviewResponseSchema
@@ -503,7 +505,7 @@ async def download_exported_package(
     export_id: str,
     owner_id: str = Depends(get_owner_id),
     service: ApplicationPreparationService = Depends(get_application_service),
-) -> Response:
+) -> StreamingResponse:
     exp, raw_bytes = service.get_export_download_bytes(
         profile_id=profile_id,
         prep_id=prep_id,
@@ -517,14 +519,15 @@ async def download_exported_package(
     }[exp.export_format]
     headers = {
         "Content-Disposition": f'attachment; filename="{exp.filename}"',
+        "Content-Length": str(len(raw_bytes)),
         "X-Export-ID": exp.export_id,
         "X-Content-SHA256": exp.content_sha256,
         "Cache-Control": "no-store",
     }
     if exp.document_id:
         headers["X-Document-ID"] = exp.document_id
-    return Response(
-        content=raw_bytes,
+    return StreamingResponse(
+        _iter_byte_chunks(raw_bytes),
         media_type=media_type,
         headers=headers,
     )

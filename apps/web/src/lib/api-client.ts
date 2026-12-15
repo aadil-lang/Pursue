@@ -17,6 +17,7 @@ import type {
   ConsentPurpose,
   CrawlRunListResponse,
   CrawlRunResponse,
+  CrawlTriggerAcceptedResponse,
   CreateCandidateProfileRequest,
   GeminiModelTier,
   GrantConsentResponse,
@@ -782,8 +783,8 @@ export async function deleteDiscoverySource(
 export async function triggerDiscoveryCrawl(
   sourceId: string,
   signal?: AbortSignal,
-): Promise<CrawlRunResponse> {
-  return requestJson<CrawlRunResponse>(
+): Promise<CrawlRunResponse | CrawlTriggerAcceptedResponse> {
+  return requestJson<CrawlRunResponse | CrawlTriggerAcceptedResponse>(
     `/api/v1/discovery/sources/${encodeURIComponent(sourceId)}/crawl`,
     { method: "POST", signal },
     "Failed to execute discovery crawl",
@@ -1534,6 +1535,38 @@ export async function uploadResumeViaDocumentWorkflow(
     },
     options?.signal,
   );
+}
+
+export async function uploadResumeDirectDocument(
+  file: File,
+  options?: {
+    profileId?: string | null;
+    onProgress?: (percent: number) => void;
+    onStageChange?: (stage: "requesting_url" | "uploading" | "verifying") => void;
+    signal?: AbortSignal;
+  },
+): Promise<CompleteDocumentUploadResponse> {
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  if (options?.profileId) {
+    formData.append("profile_id", options.profileId);
+  }
+  formData.append("document_kind", "resume_source");
+
+  options?.onStageChange?.("uploading");
+  options?.onProgress?.(35);
+  const completed = await requestJson<CompleteDocumentUploadResponse>(
+    "/api/v1/documents/upload",
+    {
+      method: "POST",
+      body: formData,
+      signal: options?.signal,
+    },
+    "Encrypted document upload failed",
+  );
+  options?.onStageChange?.("verifying");
+  options?.onProgress?.(100);
+  return completed;
 }
 
 export async function createInterviewWorkspace(

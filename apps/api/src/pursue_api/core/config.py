@@ -7,13 +7,8 @@ import os
 import re
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
-
-from pursue_api.integrations.aws_credentials import (
-    is_aws_s3_endpoint,
-    validate_aws_role_arn,
-)
 
 
 DEFAULT_CORS_ORIGINS = [
@@ -26,6 +21,10 @@ DEFAULT_CORS_ORIGINS = [
 
 _DEFAULT_HOST_PATTERN = re.compile(r"^[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$")
 _PG_IDENTIFIER_PATTERN = re.compile(r"^[a-z_][a-z0-9_]*$")
+GOOGLE_OIDC_ISSUER = "https://accounts.google.com"
+GOOGLE_OIDC_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_OIDC_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+GOOGLE_OIDC_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
 
 
 class Settings(BaseSettings):
@@ -52,8 +51,8 @@ class Settings(BaseSettings):
     db_key_provider: Literal["auto", "os_keyring", "in_memory_test"] = "auto"
     postgres_dsn: SecretStr | None = None
     postgres_migration_dsn: SecretStr | None = None
-    postgres_pool_min_size: int = Field(default=1, ge=0, le=20)
-    postgres_pool_max_size: int = Field(default=5, ge=1, le=50)
+    postgres_pool_min_size: int = Field(default=0, ge=0, le=20)
+    postgres_pool_max_size: int = Field(default=3, ge=1, le=50)
     postgres_connect_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
     postgres_statement_timeout_ms: int = Field(default=15000, ge=1000, le=120000)
     postgres_sslmode: Literal[
@@ -62,30 +61,23 @@ class Settings(BaseSettings):
     postgres_prepare_statements: bool = False
     postgres_app_role_name: str = Field(default="pursue_app", min_length=1, max_length=63)
 
-    kms_provider: Literal["none", "local_emulator", "aws_kms", "gcp_kms"] = "none"
+    kms_provider: Literal["none", "local_emulator", "env_keyring"] = "none"
     kms_key_id: str | None = None
-    kms_region: str | None = None
     kms_emulator_master_secret: SecretStr | None = None
+    master_encryption_keys: SecretStr | None = None
+    master_encryption_active_key_version: str | None = None
     dek_cache_ttl_seconds: int = Field(default=300, ge=0, le=3600)
     dek_cache_max_entries: int = Field(default=256, ge=0, le=10000)
 
-    aws_role_arn: str | None = None
-    aws_region: str | None = None
-    aws_oidc_audience: str | None = None
-    vercel_oidc_token_header: str = Field(default="x-vercel-oidc-token", min_length=1, max_length=128)
-    vercel_oidc_token_env_var: str = Field(default="VERCEL_OIDC_TOKEN", min_length=1, max_length=128)
-    aws_sts_duration_seconds: int = Field(default=900, ge=900, le=43200)
-    aws_oidc_refresh_buffer_seconds: int = Field(default=300, ge=30, le=1800)
-
-    object_storage_provider: Literal["none", "local", "s3_compatible"] = "none"
-    object_storage_bucket: str | None = None
-    object_storage_region: str = Field(default="us-east-1", min_length=1, max_length=64)
-    object_storage_endpoint: str | None = None
-    object_storage_access_key_id: SecretStr | None = None
-    object_storage_secret_access_key: SecretStr | None = None
-    object_storage_force_path_style: bool = True
-    object_storage_server_side_encryption: Literal["none", "AES256", "aws:kms"] = "AES256"
-    object_storage_kms_key_id: str | None = None
+    object_storage_provider: Literal["none", "local", "vercel_blob"] = "none"
+    blob_read_write_token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "PURSUE_BLOB_READ_WRITE_TOKEN",
+            "BLOB_READ_WRITE_TOKEN",
+            "VERCEL_BLOB_READ_WRITE_TOKEN",
+        ),
+    )
     object_storage_presign_ttl_seconds: int = Field(default=180, ge=60, le=900)
     object_storage_download_ttl_seconds: int = Field(default=120, ge=30, le=600)
     object_storage_timeout_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
@@ -116,7 +108,7 @@ class Settings(BaseSettings):
     session_absolute_timeout_seconds: int = Field(default=43200, ge=300, le=2592000)
 
     max_upload_size_bytes: int = Field(
-        default=10 * 1024 * 1024,
+        default=4_250_000,
         ge=1024,
         le=100 * 1024 * 1024,
     )
@@ -157,6 +149,7 @@ class Settings(BaseSettings):
     workflow_backoff_max_seconds: float = Field(default=900.0, ge=5.0, le=86400.0)
     workflow_cron_batch_size: int = Field(default=10, ge=1, le=100)
     workflow_step_budget_seconds: float = Field(default=45.0, ge=5.0, le=300.0)
+    workflow_invocation_budget_seconds: float = Field(default=210.0, ge=5.0, le=290.0)
 
     # P2-08A Distributed Rate Limiting & Retention Controls
     rate_limit_enabled: bool = True
@@ -187,6 +180,34 @@ class Settings(BaseSettings):
                 return val
         env_fallback = os.environ.get("CRON_SECRET", "").strip()
         return env_fallback or None
+
+    def effective_blob_read_write_token(self) -> str | None:
+        """Resolve Vercel Blob read-write token from configured settings or platform env."""
+        if self.blob_read_write_token is not None:
+            val = self.blob_read_write_token.get_secret_value().strip()
+            if val:
+                return val
+        for env_key in (
+            "PURSUE_BLOB_READ_WRITE_TOKEN",
+            "BLOB_READ_WRITE_TOKEN",
+            "VERCEL_BLOB_READ_WRITE_TOKEN",
+        ):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                return val
+        return None
+
+    def effective_oidc_endpoints(self) -> tuple[str | None, str | None, str | None]:
+        """Resolve authorization, token, and JWKS endpoints with canonical Google OIDC defaults."""
+        issuer_clean = (self.oidc_issuer or "").strip().rstrip("/")
+        auth_ep = (self.oidc_authorization_endpoint or "").strip() or None
+        token_ep = (self.oidc_token_endpoint or "").strip() or None
+        jwks_ep = (self.oidc_jwks_uri or "").strip() or None
+        if issuer_clean == GOOGLE_OIDC_ISSUER:
+            auth_ep = auth_ep or GOOGLE_OIDC_AUTH_ENDPOINT
+            token_ep = token_ep or GOOGLE_OIDC_TOKEN_ENDPOINT
+            jwks_ep = jwks_ep or GOOGLE_OIDC_JWKS_URI
+        return auth_ep, token_ep, jwks_ep
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -255,33 +276,49 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "PURSUE_POSTGRES_DSN is required when runtime_mode='hosted_postgres'."
                 )
+            if self.max_upload_size_bytes > 4_250_000:
+                raise ValueError(
+                    "PURSUE_MAX_UPLOAD_SIZE_BYTES cannot exceed 4250000 in hosted_postgres mode."
+                )
             if self.env == "production" and self.postgres_sslmode in ("disable", "allow"):
                 raise ValueError(
                     "postgres_sslmode cannot be 'disable' or 'allow' in production hosted_postgres mode."
                 )
-            if self.env == "production" and self.kms_provider not in ("aws_kms", "gcp_kms"):
+            if self.env == "production" and self.kms_provider != "env_keyring":
                 raise ValueError(
-                    "Production hosted_postgres mode requires kms_provider='aws_kms' or 'gcp_kms'."
+                    "Production hosted_postgres mode requires kms_provider='env_keyring'."
                 )
-            if self.env == "production" and self.object_storage_provider != "s3_compatible":
+            if self.env == "production" and self.object_storage_provider != "vercel_blob":
                 raise ValueError(
-                    "Production hosted_postgres mode requires object_storage_provider='s3_compatible'."
+                    "Production hosted_postgres mode requires object_storage_provider='vercel_blob'."
                 )
             self._validate_hosted_auth_config()
-        if self.object_storage_provider == "s3_compatible":
-            self._validate_s3_storage_config()
+        if self.object_storage_provider == "vercel_blob":
+            self._validate_vercel_blob_storage_config()
         if self.kms_provider == "local_emulator" and self.env == "production":
             raise ValueError(
                 "kms_provider='local_emulator' is forbidden in production environments."
             )
-        if self.kms_provider in ("aws_kms", "gcp_kms") and (
-            self.kms_key_id is None or not self.kms_key_id.strip()
+        if self.kms_provider == "env_keyring":
+            self._validate_env_keyring_config()
+        return self
+
+    def _validate_env_keyring_config(self) -> None:
+        from pursue_api.integrations.kms.env_keyring import parse_master_encryption_keys
+
+        if (
+            self.master_encryption_keys is None
+            or not self.master_encryption_keys.get_secret_value().strip()
         ):
             raise ValueError(
-                f"PURSUE_KMS_KEY_ID is required when kms_provider='{self.kms_provider}'."
+                "PURSUE_MASTER_ENCRYPTION_KEYS is required when kms_provider='env_keyring'."
             )
-        self._validate_aws_oidc_config()
-        return self
+        parsed = parse_master_encryption_keys(self.master_encryption_keys.get_secret_value())
+        active = (self.master_encryption_active_key_version or "").strip()
+        if not active or active not in parsed:
+            raise ValueError(
+                "PURSUE_MASTER_ENCRYPTION_ACTIVE_KEY_VERSION must reference a configured key version."
+            )
 
     def _validate_hosted_auth_config(self) -> None:
         if (
@@ -295,11 +332,12 @@ class Settings(BaseSettings):
             raise ValueError(
                 "session_cookie_secure cannot be false in production hosted_postgres mode."
             )
+        auth_ep, token_ep, jwks_ep = self.effective_oidc_endpoints()
         required_urls = {
             "oidc_issuer": self.oidc_issuer,
-            "oidc_authorization_endpoint": self.oidc_authorization_endpoint,
-            "oidc_token_endpoint": self.oidc_token_endpoint,
-            "oidc_jwks_uri": self.oidc_jwks_uri,
+            "oidc_authorization_endpoint": auth_ep,
+            "oidc_token_endpoint": token_ep,
+            "oidc_jwks_uri": jwks_ep,
             "oidc_redirect_uri": self.oidc_redirect_uri,
         }
         for field_name, value in required_urls.items():
@@ -329,134 +367,17 @@ class Settings(BaseSettings):
         if "openid" not in {s.strip() for s in self.oidc_scopes.split() if s.strip()}:
             raise ValueError("PURSUE_OIDC_SCOPES must include 'openid'.")
 
-    def _validate_s3_storage_config(self) -> None:
-        if not (self.object_storage_bucket or "").strip():
+    def _validate_vercel_blob_storage_config(self) -> None:
+        token = self.effective_blob_read_write_token()
+        store_id = os.environ.get("BLOB_STORE_ID", "").strip()
+        if not token and not store_id:
             raise ValueError(
-                "PURSUE_OBJECT_STORAGE_BUCKET is required when object_storage_provider='s3_compatible'."
+                "BLOB_READ_WRITE_TOKEN (or Vercel OIDC BLOB_STORE_ID) is required when object_storage_provider='vercel_blob'."
             )
-        endpoint = (self.object_storage_endpoint or "").strip()
-        if not endpoint:
+        if token and not token.startswith("vercel_blob_rw_"):
             raise ValueError(
-                "PURSUE_OBJECT_STORAGE_ENDPOINT is required when object_storage_provider='s3_compatible'."
+                "BLOB_READ_WRITE_TOKEN must use a valid 'vercel_blob_rw_' token format."
             )
-        if self.env == "production":
-            if not endpoint.startswith("https://"):
-                raise ValueError(
-                    "PURSUE_OBJECT_STORAGE_ENDPOINT must use https:// in production."
-                )
-            if self.object_storage_server_side_encryption == "none":
-                raise ValueError(
-                    "object_storage_server_side_encryption cannot be 'none' in production."
-                )
-        elif not (endpoint.startswith("https://") or endpoint.startswith("http://")):
-            raise ValueError(
-                "PURSUE_OBJECT_STORAGE_ENDPOINT must be a valid http(s) URL."
-            )
-        if self.uses_hosted_aws_s3():
-            if (
-                self.object_storage_access_key_id is not None
-                and self.object_storage_access_key_id.get_secret_value().strip()
-            ) or (
-                self.object_storage_secret_access_key is not None
-                and self.object_storage_secret_access_key.get_secret_value().strip()
-            ):
-                raise ValueError(
-                    "Static AWS access keys are forbidden in hosted AWS S3 mode; "
-                    "configure PURSUE_AWS_ROLE_ARN and Vercel OIDC instead."
-                )
-            return
-
-        if (
-            self.object_storage_access_key_id is None
-            or not self.object_storage_access_key_id.get_secret_value().strip()
-        ):
-            raise ValueError(
-                "PURSUE_OBJECT_STORAGE_ACCESS_KEY_ID is required when object_storage_provider='s3_compatible'."
-            )
-        if (
-            self.object_storage_secret_access_key is None
-            or not self.object_storage_secret_access_key.get_secret_value().strip()
-        ):
-            raise ValueError(
-                "PURSUE_OBJECT_STORAGE_SECRET_ACCESS_KEY is required when object_storage_provider='s3_compatible'."
-            )
-
-    def uses_hosted_aws_kms(self) -> bool:
-        """Return True when KMS uses AWS KMS in a hosted Vercel runtime mode."""
-        return (
-            self.runtime_mode in ("hosted_postgres", "vercel_staging")
-            and self.kms_provider == "aws_kms"
-        )
-
-    def uses_hosted_aws_s3(self) -> bool:
-        """Return True when hosted S3-compatible storage targets AWS S3."""
-        return (
-            self.runtime_mode in ("hosted_postgres", "vercel_staging")
-            and self.object_storage_provider == "s3_compatible"
-            and is_aws_s3_endpoint(self.object_storage_endpoint)
-        )
-
-    def effective_aws_region(self) -> str | None:
-        """Resolve explicit AWS region from aws_region, kms_region, or S3 storage region."""
-        for candidate in (
-            self.aws_region,
-            self.kms_region if self.kms_provider == "aws_kms" else None,
-            (
-                self.object_storage_region
-                if (
-                    self.object_storage_provider == "s3_compatible"
-                    and is_aws_s3_endpoint(self.object_storage_endpoint)
-                    and (
-                        "object_storage_region" in self.model_fields_set
-                        or self.runtime_mode != "local"
-                    )
-                )
-                else None
-            ),
-        ):
-            if isinstance(candidate, str) and candidate.strip():
-                return candidate.strip()
-        return None
-
-    def effective_object_storage_force_path_style(self) -> bool:
-        """Use virtual-hosted-style addressing for AWS S3 while preserving path-style defaults for R2/MinIO."""
-        if is_aws_s3_endpoint(self.object_storage_endpoint):
-            return False
-        return self.object_storage_force_path_style
-
-    def _validate_aws_oidc_config(self) -> None:
-        if self.aws_oidc_refresh_buffer_seconds >= self.aws_sts_duration_seconds:
-            raise ValueError(
-                "aws_oidc_refresh_buffer_seconds must be less than aws_sts_duration_seconds."
-            )
-        if self.aws_role_arn is not None and self.aws_role_arn.strip():
-            validate_aws_role_arn(self.aws_role_arn)
-
-        requires_oidc = self.uses_hosted_aws_kms() or self.uses_hosted_aws_s3()
-        if requires_oidc:
-            if self.aws_role_arn is None or not self.aws_role_arn.strip():
-                raise ValueError(
-                    "PURSUE_AWS_ROLE_ARN is required for hosted AWS KMS/S3 OIDC integration."
-                )
-            validate_aws_role_arn(self.aws_role_arn)
-            if not self.effective_aws_region():
-                raise ValueError(
-                    "PURSUE_AWS_REGION (or PURSUE_KMS_REGION) is required for hosted AWS KMS/S3 OIDC integration."
-                )
-            if (
-                self.uses_hosted_aws_s3()
-                and "object_storage_force_path_style" in self.model_fields_set
-                and self.object_storage_force_path_style
-            ):
-                raise ValueError(
-                    "PURSUE_OBJECT_STORAGE_FORCE_PATH_STYLE cannot be true for hosted AWS S3; "
-                    "virtual-hosted-style addressing is required."
-                )
-        elif self.aws_role_arn is not None and self.aws_role_arn.strip():
-            if not self.effective_aws_region():
-                raise ValueError(
-                    "PURSUE_AWS_REGION is required when PURSUE_AWS_ROLE_ARN is configured."
-                )
 
     def effective_session_cookie_secure(self) -> bool:
         """Return whether auth session cookies must set the Secure attribute."""

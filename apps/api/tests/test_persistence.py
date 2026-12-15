@@ -109,6 +109,7 @@ def test_new_encrypted_database_creation_and_reopen_with_same_key(
         (10, "0010_durable_consent"),
         (11, "0011_durable_workflows"),
         (12, "0012_security_ops_hardening"),
+        (13, "0013_aws_free_storage_provider"),
     ]
     storage_2.close()
 

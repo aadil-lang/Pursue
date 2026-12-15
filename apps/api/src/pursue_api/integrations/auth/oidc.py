@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import logging
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -54,13 +55,14 @@ class OIDCProviderConfig:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "OIDCProviderConfig":
+        auth_ep, token_ep, jwks_ep = settings.effective_oidc_endpoints()
         if (
             not settings.oidc_issuer
             or not settings.oidc_client_id
             or settings.oidc_client_secret is None
-            or not settings.oidc_authorization_endpoint
-            or not settings.oidc_token_endpoint
-            or not settings.oidc_jwks_uri
+            or not auth_ep
+            or not token_ep
+            or not jwks_ep
             or not settings.oidc_redirect_uri
         ):
             raise OIDCAuthenticationError(
@@ -73,9 +75,9 @@ class OIDCProviderConfig:
             issuer=settings.oidc_issuer.strip().rstrip("/"),
             client_id=settings.oidc_client_id.strip(),
             client_secret=settings.oidc_client_secret.get_secret_value(),
-            authorization_endpoint=settings.oidc_authorization_endpoint.strip(),
-            token_endpoint=settings.oidc_token_endpoint.strip(),
-            jwks_uri=settings.oidc_jwks_uri.strip(),
+            authorization_endpoint=auth_ep,
+            token_endpoint=token_ep,
+            jwks_uri=jwks_ep,
             redirect_uri=settings.oidc_redirect_uri.strip(),
             scopes=settings.oidc_scopes.strip(),
             clock_skew_seconds=settings.oidc_clock_skew_seconds,
@@ -157,13 +159,17 @@ class OIDCTokenVerifier:
         *,
         http_client: httpx.Client | None = None,
         jwks_cache_ttl_seconds: int = 300,
+        jwks_failed_fetch_cooldown_seconds: float = 15.0,
     ) -> None:
         self.config = config
         self._owns_client = http_client is None
         self._http_client = http_client or httpx.Client(timeout=10.0, follow_redirects=False)
         self._jwks_cache_ttl_seconds = jwks_cache_ttl_seconds
+        self._jwks_failed_fetch_cooldown_seconds = max(0.0, float(jwks_failed_fetch_cooldown_seconds))
+        self._jwks_lock = threading.RLock()
         self._jwks_keys_by_kid: dict[str | None, Any] = {}
         self._jwks_expires_at: float = 0.0
+        self._last_failed_jwks_fetch_at: float | None = None
 
     def close(self) -> None:
         if self._owns_client:
@@ -347,17 +353,50 @@ class OIDCTokenVerifier:
             nonce=raw_nonce,
         )
 
-    def _resolve_signing_key(self, *, kid: str | None) -> Any:
-        now = time.monotonic()
-        if now < self._jwks_expires_at and kid in self._jwks_keys_by_kid:
-            return self._jwks_keys_by_kid[kid]
-
-        self._refresh_jwks()
-        if kid in self._jwks_keys_by_kid:
-            return self._jwks_keys_by_kid[kid]
-        if kid is None and len(self._jwks_keys_by_kid) == 1:
+    def _lookup_key(self, kid: str | None) -> Any | None:
+        if kid is not None:
+            return self._jwks_keys_by_kid.get(kid)
+        if len(self._jwks_keys_by_kid) == 1:
             return next(iter(self._jwks_keys_by_kid.values()))
-        raise OIDCAuthenticationError("Unable to match OIDC signing key in provider JWKS.")
+        return None
+
+    def _resolve_signing_key(self, *, kid: str | None) -> Any:
+        with self._jwks_lock:
+            now = time.monotonic()
+            if now < self._jwks_expires_at:
+                cached = self._lookup_key(kid)
+                if cached is not None:
+                    return cached
+
+            if (
+                self._last_failed_jwks_fetch_at is not None
+                and (now - self._last_failed_jwks_fetch_at) < self._jwks_failed_fetch_cooldown_seconds
+            ):
+                if self._jwks_keys_by_kid:
+                    stale = self._lookup_key(kid)
+                    if stale is not None:
+                        return stale
+                raise OIDCAuthenticationError(
+                    "Unable to retrieve identity provider signing keys (cooldown active).",
+                    code="oidc_jwks_unavailable",
+                    status_code=502,
+                )
+
+            try:
+                self._refresh_jwks()
+                self._last_failed_jwks_fetch_at = None
+            except OIDCAuthenticationError:
+                self._last_failed_jwks_fetch_at = time.monotonic()
+                if self._jwks_keys_by_kid:
+                    stale = self._lookup_key(kid)
+                    if stale is not None:
+                        return stale
+                raise
+
+            matched = self._lookup_key(kid)
+            if matched is not None:
+                return matched
+            raise OIDCAuthenticationError("Unable to match OIDC signing key in provider JWKS.")
 
     def _refresh_jwks(self) -> None:
         try:

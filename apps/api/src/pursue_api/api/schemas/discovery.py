@@ -118,6 +118,20 @@ class CrawlRunListResponseSchema(BaseModel):
     runs: list[CrawlRunResponseSchema]
 
 
+class CrawlTriggerAcceptedResponseSchema(BaseModel):
+    """HTTP 202 acceptance payload when a durable discovery crawl is enqueued for async execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    accepted: bool = True
+    workflow_id: str
+    source_id: str
+    workflow_kind: str
+    status: str
+    deduplicated: bool = False
+    crawl_run_id: str | None = None
+
+
 class DiscoveredJobResponseSchema(BaseModel):
     """Normalized job listing with lifecycle and deduplication metadata."""
 

@@ -26,6 +26,7 @@ import {
   generateCoverLetter,
   generateTailoredResume,
   getApplicationWorkspace,
+  getDocumentStorageCapabilities,
   getExportDownloadUrl,
   listApplicationWorkspaces,
   listPrioritizedDecisions,
@@ -435,18 +436,21 @@ export function ApplicationWorkspacePanel({
     setError(null);
     try {
       if (isHostedMode && hasDocumentId) {
-        const dl = await getExportDownloadUrl(profileId, active.prep_id, exportId);
-        const a = document.createElement("a");
-        a.href = dl.download_url;
-        a.download = dl.filename;
-        a.rel = "noopener noreferrer";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setBanner(
-          `Prepared short-lived encrypted download (${dl.expires_in_seconds}s) for ${dl.filename}.`,
-        );
-        return;
+        const caps = await getDocumentStorageCapabilities().catch(() => null);
+        if (caps?.presigned_supported) {
+          const dl = await getExportDownloadUrl(profileId, active.prep_id, exportId);
+          const a = document.createElement("a");
+          a.href = dl.download_url;
+          a.download = dl.filename;
+          a.rel = "noopener noreferrer";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setBanner(
+            `Prepared short-lived encrypted download (${dl.expires_in_seconds}s) for ${dl.filename}.`,
+          );
+          return;
+        }
       }
 
       const blob = await downloadExportedPackageBinary(profileId, active.prep_id, exportId);

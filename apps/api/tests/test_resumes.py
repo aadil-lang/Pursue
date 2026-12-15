@@ -365,3 +365,48 @@ def test_extraction_does_not_invoke_ai_provider_or_log_sensitive_content(
     assert "CONFIDENTIAL_SYNTHETIC_BODY_TOKEN" not in combined_logs
     assert "John_Doe_Secret_Filename.pdf" not in combined_logs
     assert "Synthetic Person Name" not in combined_logs
+
+
+def test_rejects_oversized_http_content_length_and_binary_upload_cap(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        env="test",
+        db_path=str(tmp_path / "db.sqlite"),
+        db_key_provider="in_memory_test",
+        ai_provider="none",
+        max_upload_size_bytes=4_250_000,
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        tok = app.state.api_token_store.get_token().get_secret_value()
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        # Pre-check HTTP request size guard above 4,500,000 bytes returns 413
+        too_big_http = client.post(
+            "/api/v1/resumes/extract",
+            headers={**headers, "Content-Length": "4600000"},
+            files={"file": ("small.pdf", _build_synthetic_pdf(["ok"]), PDF_MIME)},
+        )
+        assert too_big_http.status_code == 413
+
+        # Binary payload > max_upload_size_bytes returns 413 on /api/v1/documents/upload
+        app_small = create_app(
+            settings=settings.model_copy(
+                update={
+                    "db_path": str(tmp_path / "db-small.sqlite"),
+                    "max_upload_size_bytes": 512,
+                    "object_storage_provider": "local",
+                    "local_storage_dir": str(tmp_path / "obj"),
+                }
+            )
+        )
+        with TestClient(app_small) as small_client:
+            small_tok = app_small.state.api_token_store.get_token().get_secret_value()
+            oversized = _build_synthetic_pdf(["A" * 500])
+            assert len(oversized) > 512
+            res = small_client.post(
+                "/api/v1/documents/upload",
+                headers={"Authorization": f"Bearer {small_tok}"},
+                files={"file": ("over.pdf", oversized, PDF_MIME)},
+            )
+            assert res.status_code == 413

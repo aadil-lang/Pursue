@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
-ObjectStorageProviderName = Literal["s3_compatible", "local_filesystem"]
+ObjectStorageProviderName = Literal["vercel_blob", "local_filesystem"]
 
 
 @dataclass(frozen=True, slots=True)

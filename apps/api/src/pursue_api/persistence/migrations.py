@@ -1291,6 +1291,81 @@ MIGRATIONS: tuple[Migration, ...] = (
         PRAGMA foreign_keys = ON;
         """,
     ),
+    Migration(
+        version=13,
+        name="0013_aws_free_storage_provider",
+        sql="""
+        PRAGMA foreign_keys = OFF;
+
+        CREATE TABLE document_assets_v13 (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            profile_id TEXT REFERENCES candidate_profiles(id) ON DELETE CASCADE,
+            prep_id TEXT REFERENCES application_preparations(id) ON DELETE SET NULL,
+            document_kind TEXT NOT NULL CHECK (
+                document_kind IN (
+                    'resume_source',
+                    'application_export_pdf',
+                    'application_export_docx',
+                    'application_export_markdown'
+                )
+            ),
+            storage_provider TEXT NOT NULL CHECK (
+                storage_provider IN ('local_filesystem', 'vercel_blob')
+            ),
+            storage_bucket TEXT NOT NULL,
+            staging_object_key TEXT,
+            encrypted_object_key TEXT,
+            ephemeral_download_key TEXT,
+            ephemeral_download_expires_at TEXT,
+            upload_state TEXT NOT NULL CHECK (
+                upload_state IN (
+                    'pending_upload',
+                    'uploaded',
+                    'verified',
+                    'processing',
+                    'processed',
+                    'failed',
+                    'expired',
+                    'deleted'
+                )
+            ),
+            content_type TEXT NOT NULL,
+            original_filename TEXT NOT NULL,
+            expected_size_bytes INTEGER,
+            expected_sha256 TEXT,
+            actual_size_bytes INTEGER,
+            actual_sha256 TEXT,
+            blob_encryption_key_version INTEGER,
+            extracted_text TEXT,
+            character_count INTEGER,
+            page_count INTEGER,
+            extraction_status TEXT,
+            warnings_json TEXT NOT NULL,
+            extraction_metadata_json TEXT,
+            error_code TEXT,
+            error_message TEXT,
+            upload_intent_expires_at TEXT,
+            verified_at TEXT,
+            processed_at TEXT,
+            deleted_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO document_assets_v13 SELECT * FROM document_assets;
+        DROP TABLE document_assets;
+        ALTER TABLE document_assets_v13 RENAME TO document_assets;
+
+        CREATE INDEX IF NOT EXISTS idx_document_assets_owner_state
+            ON document_assets (owner_id, upload_state, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_document_assets_owner_profile
+            ON document_assets (owner_id, profile_id, created_at DESC);
+
+        PRAGMA foreign_keys = ON;
+        """,
+    ),
 )
 
 

@@ -8,7 +8,7 @@ import os
 import secrets
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -195,13 +195,191 @@ class DocumentStorageService:
     def _require_encryption_when_hosted(
         self, storage: ObjectStorageProvider, principal: TrustedTenantPrincipal | None
     ) -> TrustedTenantPrincipal | None:
-        if storage.provider_name == "s3_compatible":
+        if storage.provider_name == "vercel_blob":
             if self._envelope_service is None or principal is None:
                 raise PersistenceError(
                     "Tenant envelope encryption and trusted principal are required for hosted object storage.",
                     code="encryption_required",
                 )
         return principal
+
+    def _encrypt_and_store_blob(
+        self,
+        *,
+        storage: ObjectStorageProvider,
+        resolved_principal: TrustedTenantPrincipal | None,
+        owner_id: str,
+        doc_id: str,
+        document_kind: DocumentKind,
+        content_type: str,
+        raw_bytes: bytes,
+    ) -> tuple[str, int | None]:
+        """Encrypt document bytes under the tenant DEK and store ciphertext privately."""
+        permanent_key = f"v1/enc/{owner_id}/{doc_id}/{secrets.token_hex(12)}.enc"
+        blob_kv: int | None = None
+        blob_payload = raw_bytes
+        blob_content_type = content_type
+
+        if self._envelope_service is not None:
+            if resolved_principal is None:
+                raise PersistenceError(
+                    "Trusted tenant principal is required to encrypt document blobs.",
+                    code="encryption_required",
+                )
+            encrypted_blob, blob_meta = self._envelope_service.encrypt_bytes(
+                resolved_principal,
+                table_name="document_assets",
+                record_id=doc_id,
+                purpose=_blob_purpose_for_kind(document_kind),
+                plaintext=raw_bytes,
+            )
+            blob_payload = encrypted_blob
+            blob_kv = blob_meta.key_version
+            blob_content_type = "application/octet-stream"
+        elif storage.provider_name == "vercel_blob":
+            raise PersistenceError(
+                "Hosted Vercel Blob object storage requires P2-02 envelope encryption.",
+                code="encryption_required",
+            )
+
+        storage.put_object(
+            permanent_key,
+            blob_payload,
+            content_type=blob_content_type,
+        )
+        return permanent_key, blob_kv
+
+    async def upload_and_extract_document(
+        self,
+        *,
+        owner_id: str,
+        raw_filename: str | None,
+        content_type: str | None,
+        chunks: AsyncIterator[bytes],
+        profile_id: str | None = None,
+        document_kind: DocumentKind = "resume_source",
+        principal: TrustedTenantPrincipal | None = None,
+    ) -> DocumentAssetRecord:
+        """Stream an upload bounded by max_upload_size_bytes, extract text, encrypt, and archive privately."""
+        storage = self._require_storage()
+        resolved_principal = self._resolve_principal(owner_id, principal)
+        self._require_encryption_when_hosted(storage, resolved_principal)
+
+        if profile_id is not None and self._validate_profile_owner is not None:
+            self._validate_profile_owner(profile_id, owner_id)
+
+        if document_kind != "resume_source":
+            raise DomainValidationError(
+                "Direct browser uploads are only supported for candidate resume documents.",
+                code="unsupported_document_kind",
+            )
+
+        safe_filename = sanitize_filename(raw_filename)
+        doc_type = detect_document_type(safe_filename, content_type)
+        canonical_content_type = _CANONICAL_MIME_BY_DOC_TYPE[doc_type]
+        doc_id = str(uuid.uuid4())
+
+        if self._temp_dir is not None:
+            Path(self._temp_dir).mkdir(parents=True, exist_ok=True)
+        temp_fd, temp_path_str = tempfile.mkstemp(
+            prefix="pursue_upload_",
+            suffix=f".{doc_type}",
+            dir=self._temp_dir,
+        )
+        temp_path = Path(temp_path_str)
+        total_bytes = 0
+        sha_hasher = hashlib.sha256()
+
+        try:
+            with os.fdopen(temp_fd, "wb") as handle:
+                async for chunk in chunks:
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > self._max_upload_size_bytes:
+                        raise FileTooLargeError(self._max_upload_size_bytes)
+                    sha_hasher.update(chunk)
+                    handle.write(chunk)
+
+            if total_bytes <= 0:
+                raise EmptyFileError()
+
+            extraction: ResumeExtractionResult = self._resume_service.extract_from_path(
+                file_path=temp_path,
+                filename=safe_filename,
+                doc_type=doc_type,
+                total_bytes=total_bytes,
+                extraction_id=doc_id,
+            )
+            raw_bytes = temp_path.read_bytes()
+            actual_sha = sha_hasher.hexdigest()
+
+            permanent_key, blob_kv = self._encrypt_and_store_blob(
+                storage=storage,
+                resolved_principal=resolved_principal,
+                owner_id=owner_id,
+                doc_id=doc_id,
+                document_kind=document_kind,
+                content_type=canonical_content_type,
+                raw_bytes=raw_bytes,
+            )
+            now_iso = self._now().isoformat()
+            record = DocumentAssetRecord(
+                document_id=doc_id,
+                owner_id=owner_id,
+                profile_id=profile_id,
+                prep_id=None,
+                document_kind=document_kind,
+                storage_provider=storage.provider_name,
+                storage_bucket="vercel-blob" if storage.provider_name == "vercel_blob" else self._bucket_name,
+                staging_object_key=None,
+                encrypted_object_key=permanent_key,
+                ephemeral_download_key=None,
+                ephemeral_download_expires_at=None,
+                upload_state="processed",
+                content_type=canonical_content_type,
+                original_filename=safe_filename,
+                expected_size_bytes=total_bytes,
+                expected_sha256=actual_sha,
+                actual_size_bytes=total_bytes,
+                actual_sha256=actual_sha,
+                blob_encryption_key_version=blob_kv,
+                extracted_text=extraction.extracted_text,
+                character_count=extraction.character_count,
+                page_count=extraction.page_count,
+                extraction_status=extraction.status,
+                warnings=list(extraction.warnings),
+                extraction_metadata=(
+                    asdict(extraction.metadata) if extraction.metadata is not None else None
+                ),
+                error_code=None,
+                error_message=None,
+                upload_intent_expires_at=None,
+                verified_at=now_iso,
+                processed_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+            try:
+                saved = self._repository.create_document(record, principal=resolved_principal)
+            except Exception:
+                self._safe_delete_storage_key(storage, permanent_key)
+                raise
+
+            logger.info(
+                "Private document uploaded, verified, extracted, encrypted, and archived.",
+                extra={
+                    "document_id": saved.document_id,
+                    "actual_size_bytes": total_bytes,
+                    "extraction_status": saved.extraction_status,
+                },
+            )
+            return saved
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def create_upload_intent(
         self,
@@ -219,7 +397,7 @@ class DocumentStorageService:
         storage = self._require_storage()
         if not storage.supports_presigned_urls:
             raise ObjectStorageUnavailableError(
-                "Direct presigned uploads require hosted S3-compatible object storage."
+                "Direct presigned uploads are not enabled for this storage backend."
             )
         resolved_principal = self._resolve_principal(owner_id, principal)
         self._require_encryption_when_hosted(storage, resolved_principal)
@@ -489,37 +667,14 @@ class DocumentStorageService:
                 )
                 raise
 
-            permanent_key = f"v1/enc/{owner_id}/{record.document_id}/{secrets.token_hex(12)}.enc"
-            blob_kv: int | None = None
-            blob_payload = raw_bytes
-            blob_content_type = record.content_type
-
-            if self._envelope_service is not None:
-                if resolved_principal is None:
-                    raise PersistenceError(
-                        "Trusted tenant principal is required to encrypt document blobs.",
-                        code="encryption_required",
-                    )
-                encrypted_blob, blob_meta = self._envelope_service.encrypt_bytes(
-                    resolved_principal,
-                    table_name="document_assets",
-                    record_id=record.document_id,
-                    purpose=_blob_purpose_for_kind(record.document_kind),
-                    plaintext=raw_bytes,
-                )
-                blob_payload = encrypted_blob
-                blob_kv = blob_meta.key_version
-                blob_content_type = "application/octet-stream"
-            elif storage.provider_name == "s3_compatible":
-                raise PersistenceError(
-                    "Hosted S3-compatible object storage requires P2-02 envelope encryption.",
-                    code="encryption_required",
-                )
-
-            storage.put_object(
-                permanent_key,
-                blob_payload,
-                content_type=blob_content_type,
+            permanent_key, blob_kv = self._encrypt_and_store_blob(
+                storage=storage,
+                resolved_principal=resolved_principal,
+                owner_id=owner_id,
+                doc_id=record.document_id,
+                document_kind=record.document_kind,
+                content_type=record.content_type,
+                raw_bytes=raw_bytes,
             )
             self._safe_delete_storage_key(storage, record.staging_object_key)
 
@@ -586,37 +741,14 @@ class DocumentStorageService:
             )
         doc_kind, content_type = spec
         doc_id = str(uuid.uuid4())
-        permanent_key = f"v1/enc/{owner_id}/{doc_id}/{secrets.token_hex(12)}.enc"
-        blob_payload = raw_bytes
-        blob_kv: int | None = None
-        blob_content_type = content_type
-
-        if self._envelope_service is not None:
-            if resolved_principal is None:
-                raise PersistenceError(
-                    "Trusted tenant principal is required to encrypt export blobs.",
-                    code="encryption_required",
-                )
-            encrypted_blob, blob_meta = self._envelope_service.encrypt_bytes(
-                resolved_principal,
-                table_name="document_assets",
-                record_id=doc_id,
-                purpose=_BLOB_PURPOSE_EXPORT,
-                plaintext=raw_bytes,
-            )
-            blob_payload = encrypted_blob
-            blob_kv = blob_meta.key_version
-            blob_content_type = "application/octet-stream"
-        elif storage.provider_name == "s3_compatible":
-            raise PersistenceError(
-                "Hosted S3-compatible object storage requires P2-02 envelope encryption.",
-                code="encryption_required",
-            )
-
-        storage.put_object(
-            permanent_key,
-            blob_payload,
-            content_type=blob_content_type,
+        permanent_key, blob_kv = self._encrypt_and_store_blob(
+            storage=storage,
+            resolved_principal=resolved_principal,
+            owner_id=owner_id,
+            doc_id=doc_id,
+            document_kind=doc_kind,
+            content_type=content_type,
+            raw_bytes=raw_bytes,
         )
         now_iso = self._now().isoformat()
         record = DocumentAssetRecord(
@@ -626,7 +758,7 @@ class DocumentStorageService:
             prep_id=prep_id,
             document_kind=doc_kind,
             storage_provider=storage.provider_name,
-            storage_bucket=self._bucket_name,
+            storage_bucket="vercel-blob" if storage.provider_name == "vercel_blob" else self._bucket_name,
             staging_object_key=None,
             encrypted_object_key=permanent_key,
             ephemeral_download_key=None,
@@ -705,7 +837,7 @@ class DocumentStorageService:
                 )
             return storage, record, plaintext
 
-        if storage.provider_name == "s3_compatible":
+        if storage.provider_name == "vercel_blob":
             raise PersistenceError(
                 "Unencrypted hosted object downloads are forbidden.",
                 code="encryption_required",
@@ -727,7 +859,7 @@ class DocumentStorageService:
         )
         if not storage.supports_presigned_urls:
             raise ObjectStorageUnavailableError(
-                "Presigned download URLs require hosted S3-compatible object storage."
+                "Presigned download URLs are not enabled for this storage backend."
             )
 
         resolved_principal = self._resolve_principal(owner_id, principal)

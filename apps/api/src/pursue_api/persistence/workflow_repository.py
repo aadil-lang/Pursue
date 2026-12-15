@@ -367,6 +367,17 @@ class WorkflowRepository(Protocol):
         principal: TrustedTenantPrincipal | None = None,
     ) -> WorkflowRunRecord: ...
 
+    def yield_at_checkpoint(
+        self,
+        *,
+        workflow_id: str,
+        owner_id: str,
+        lease_token: str,
+        result_summary: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        principal: TrustedTenantPrincipal | None = None,
+    ) -> WorkflowRunRecord: ...
+
     def fail_or_schedule_retry(
         self,
         *,
@@ -567,6 +578,42 @@ class SQLCipherWorkflowRepository:
         principal: TrustedTenantPrincipal | None = None,
     ) -> WorkflowRunRecord | None:
         with self._storage.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM workflow_runs WHERE id = ? AND owner_id = ?;",
+                (workflow_id, owner_id),
+            ).fetchone()
+            return self._hydrate_workflow(conn, row)
+
+    def yield_at_checkpoint(
+        self,
+        *,
+        workflow_id: str,
+        owner_id: str,
+        lease_token: str,
+        result_summary: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        principal: TrustedTenantPrincipal | None = None,
+    ) -> WorkflowRunRecord:
+        del principal
+        now_iso = (now or now_utc()).isoformat()
+        with self._storage.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE workflow_runs
+                SET status = 'retrying',
+                    next_retry_at = ?,
+                    attempt_count = MAX(0, attempt_count - 1),
+                    lease_token = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    result_summary_json = ?,
+                    updated_at = ?
+                WHERE id = ? AND owner_id = ? AND lease_token = ?;
+                """,
+                (now_iso, json.dumps(result_summary or {}), now_iso, workflow_id, owner_id, lease_token),
+            )
+            if cur.rowcount != 1:
+                raise DomainValidationError("Workflow lease mismatch when yielding at checkpoint.")
             row = conn.execute(
                 "SELECT * FROM workflow_runs WHERE id = ? AND owner_id = ?;",
                 (workflow_id, owner_id),
@@ -914,6 +961,42 @@ class SQLCipherWorkflowRepository:
             ).fetchone()
             return self._hydrate_workflow(conn, row)
 
+    def yield_at_checkpoint(
+        self,
+        *,
+        workflow_id: str,
+        owner_id: str,
+        lease_token: str,
+        result_summary: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        principal: TrustedTenantPrincipal | None = None,
+    ) -> WorkflowRunRecord:
+        del principal
+        now_iso = (now or now_utc()).isoformat()
+        with self._storage.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE workflow_runs
+                SET status = 'retrying',
+                    next_retry_at = ?,
+                    attempt_count = MAX(0, attempt_count - 1),
+                    lease_token = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    result_summary_json = ?,
+                    updated_at = ?
+                WHERE id = ? AND owner_id = ? AND lease_token = ?;
+                """,
+                (now_iso, json.dumps(result_summary or {}), now_iso, workflow_id, owner_id, lease_token),
+            )
+            if cur.rowcount != 1:
+                raise DomainValidationError("Workflow lease mismatch when yielding at checkpoint.")
+            row = conn.execute(
+                "SELECT * FROM workflow_runs WHERE id = ? AND owner_id = ?;",
+                (workflow_id, owner_id),
+            ).fetchone()
+            return self._hydrate_workflow(conn, row)
+
     def fail_or_schedule_retry(
         self,
         *,
@@ -1030,6 +1113,42 @@ class SQLCipherWorkflowRepository:
                 """,
                 (now_iso, workflow_id, owner_id),
             )
+            row = conn.execute(
+                "SELECT * FROM workflow_runs WHERE id = ? AND owner_id = ?;",
+                (workflow_id, owner_id),
+            ).fetchone()
+            return self._hydrate_workflow(conn, row)
+
+    def yield_at_checkpoint(
+        self,
+        *,
+        workflow_id: str,
+        owner_id: str,
+        lease_token: str,
+        result_summary: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        principal: TrustedTenantPrincipal | None = None,
+    ) -> WorkflowRunRecord:
+        del principal
+        now_iso = (now or now_utc()).isoformat()
+        with self._storage.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE workflow_runs
+                SET status = 'retrying',
+                    next_retry_at = ?,
+                    attempt_count = MAX(0, attempt_count - 1),
+                    lease_token = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    result_summary_json = ?,
+                    updated_at = ?
+                WHERE id = ? AND owner_id = ? AND lease_token = ?;
+                """,
+                (now_iso, json.dumps(result_summary or {}), now_iso, workflow_id, owner_id, lease_token),
+            )
+            if cur.rowcount != 1:
+                raise DomainValidationError("Workflow lease mismatch when yielding at checkpoint.")
             row = conn.execute(
                 "SELECT * FROM workflow_runs WHERE id = ? AND owner_id = ?;",
                 (workflow_id, owner_id),

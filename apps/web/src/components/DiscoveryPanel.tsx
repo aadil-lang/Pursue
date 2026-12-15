@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CrawlRunResponse,
   CrawlRunStatus,
@@ -15,6 +15,7 @@ import type {
 import {
   cancelWorkflow,
   deleteDiscoverySource,
+  getWorkflow,
   listDiscoveredJobs,
   listDiscoverySourceRuns,
   listDiscoverySources,
@@ -182,12 +183,20 @@ export function DiscoveryPanel({
     [selectedSourceId],
   );
 
+  const crawlPollAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     const controller = new AbortController();
     void loadWorkspaceData(controller.signal);
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshToken]);
+
+  useEffect(() => {
+    return () => {
+      crawlPollAbortRef.current?.abort();
+    };
+  }, []);
 
   const overview = useMemo(
     () => buildDiscoveryOverview(sourceList, jobs, runsBySource),
@@ -346,13 +355,13 @@ export function DiscoveryPanel({
     setBanner(null);
     setSelectedSourceId(source.source_id);
     setPendingCrawlIds((prev) => new Set(prev).add(source.source_id));
-    try {
-      const run = await triggerDiscoveryCrawl(source.source_id);
+
+    const refreshSourceState = async (signal?: AbortSignal) => {
       const [refreshedSources, refreshedJobs, refreshedRuns, refreshedWfs] = await Promise.all([
-        listDiscoverySources(),
-        listDiscoveredJobs(),
-        listDiscoverySourceRuns(source.source_id, 20),
-        listWorkflows({ limit: 15 }).catch(() => ({ workflows: [] })),
+        listDiscoverySources(signal),
+        listDiscoveredJobs(undefined, signal),
+        listDiscoverySourceRuns(source.source_id, 20, signal),
+        listWorkflows({ limit: 15 }, signal).catch(() => ({ workflows: [] })),
       ]);
       setSourceList(refreshedSources);
       setJobs(refreshedJobs.jobs);
@@ -361,7 +370,86 @@ export function DiscoveryPanel({
         ...prev,
         [source.source_id]: refreshedRuns.runs,
       }));
+    };
 
+    try {
+      const crawlResult = await triggerDiscoveryCrawl(source.source_id);
+      if ("accepted" in crawlResult && crawlResult.accepted) {
+        await refreshSourceState();
+        setBanner(
+          `Discovery crawl accepted for ${source.employer_name} — durable workflow checkpoints persist on the server even if you close this tab.`,
+        );
+
+        crawlPollAbortRef.current?.abort();
+        const pollController = new AbortController();
+        crawlPollAbortRef.current = pollController;
+        const delaysMs = [3000, 5000, 8000];
+        let latestWf: WorkflowRunResponse | null = null;
+
+        for (let attempt = 0; attempt < 25; attempt += 1) {
+          if (pollController.signal.aborted) break;
+          const waitMs = delaysMs[Math.min(attempt, delaysMs.length - 1)];
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, waitMs);
+            pollController.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          if (pollController.signal.aborted) break;
+          if (typeof document !== "undefined" && document.hidden) {
+            continue;
+          }
+          latestWf = await getWorkflow(crawlResult.workflow_id, pollController.signal);
+          setWorkflows((prev) => {
+            const exists = prev.some((w) => w.workflow_id === latestWf!.workflow_id);
+            return exists
+              ? prev.map((w) => (w.workflow_id === latestWf!.workflow_id ? latestWf! : w))
+              : [latestWf!, ...prev];
+          });
+          const leaseExpired =
+            latestWf.status === "running" &&
+            latestWf.lease_expires_at !== null &&
+            Number.isFinite(Date.parse(latestWf.lease_expires_at)) &&
+            Date.parse(latestWf.lease_expires_at) <= Date.now();
+          if (
+            ["completed", "failed", "dead_lettered", "cancelled"].includes(latestWf.status) ||
+            leaseExpired
+          ) {
+            break;
+          }
+        }
+
+        if (!pollController.signal.aborted) {
+          await refreshSourceState(pollController.signal);
+          if (latestWf?.status === "completed") {
+            setBanner(
+              `Crawl completed for ${source.employer_name}. Coordinated intelligence & Action Queue updated automatically.`,
+            );
+            onDiscoveryUpdated?.();
+          } else if (
+            latestWf &&
+            ["failed", "dead_lettered", "cancelled"].includes(latestWf.status)
+          ) {
+            setError(
+              `Crawl ${latestWf.status} for ${source.employer_name}: ${latestWf.last_error_message ?? latestWf.last_error_category ?? "Workflow execution failed"}.`,
+            );
+          } else {
+            setBanner(
+              `Discovery crawl for ${source.employer_name} is checkpointed in Durable Workflows. You can resume or monitor progress below anytime.`,
+            );
+            onDiscoveryUpdated?.();
+          }
+        }
+        return;
+      }
+
+      const run = crawlResult as CrawlRunResponse;
+      await refreshSourceState();
       if (run.status === "succeeded") {
         setBanner(
           `Crawl succeeded for ${source.employer_name}: ${run.jobs_seen} seen (${run.jobs_new} new, ${run.jobs_updated} updated, ${run.jobs_reposted} reposted, ${run.jobs_expired} expired). Coordinated intelligence & Action Queue updated automatically.`,
@@ -373,6 +461,9 @@ export function DiscoveryPanel({
       }
       onDiscoveryUpdated?.();
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
       setError(formatDiscoveryError(err).message);
       await loadRunsForSource(source.source_id).catch(() => undefined);
     } finally {
@@ -1010,8 +1101,13 @@ export function DiscoveryPanel({
           <ul className="entry-list">
             {workflows.map((wf) => {
               const wfBusy = busyWorkflowIds.has(wf.workflow_id);
+              const isStalled =
+                wf.status === "running" &&
+                wf.lease_expires_at !== null &&
+                Number.isFinite(Date.parse(wf.lease_expires_at)) &&
+                Date.parse(wf.lease_expires_at) <= Date.now();
               const canRetry = ["failed", "dead_lettered", "cancelled"].includes(wf.status);
-              const canResume = ["pending", "retrying"].includes(wf.status);
+              const canResume = ["pending", "retrying"].includes(wf.status) || isStalled;
               const canCancel = ["pending", "running", "retrying"].includes(wf.status);
               return (
                 <li key={wf.workflow_id} className="entry-item">
@@ -1020,6 +1116,9 @@ export function DiscoveryPanel({
                       <span className={`badge ${WORKFLOW_STATUS_BADGE_CLASS[wf.status]}`}>
                         {wf.status}
                       </span>
+                      {isStalled && (
+                        <span className="badge badge--warning">Stalled / Resumable</span>
+                      )}
                       <span className="badge badge--neutral">{wf.trigger_type}</span>
                       <strong>{wf.workflow_kind}</strong>
                       <span className="muted">
@@ -1063,7 +1162,7 @@ export function DiscoveryPanel({
                         disabled={wfBusy}
                         onClick={() => void handleWorkflowAction(wf.workflow_id, "resume")}
                       >
-                        Run Now
+                        {isStalled ? "Resume Checkpoint" : "Run Now"}
                       </button>
                     )}
                     {canCancel && (

@@ -13,10 +13,11 @@ import {
   ApiClientError,
   extractResumeFile,
   getDocumentStorageCapabilities,
+  uploadResumeDirectDocument,
   uploadResumeViaDocumentWorkflow,
 } from "@/lib/api-client";
 
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_FILE_SIZE_BYTES = 4_250_000; // Free-tier Vercel proxy-safe limit (< 4.5 MB w/ multipart framing)
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx"] as const;
 
 type UploadState =
@@ -64,6 +65,7 @@ export function ResumeUploadCard({
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFileInfo, setSelectedFileInfo] = useState<string | null>(null);
   const [presignedSupported, setPresignedSupported] = useState<boolean | null>(null);
+  const [storageConfigured, setStorageConfigured] = useState<boolean | null>(null);
   const [maxUploadBytes, setMaxUploadBytes] = useState<number>(MAX_FILE_SIZE_BYTES);
   const [linking, setLinking] = useState(false);
   const [linkFeedback, setLinkFeedback] = useState<string | null>(null);
@@ -73,12 +75,14 @@ export function ResumeUploadCard({
   useEffect(() => {
     if (!isHostedMode) {
       setPresignedSupported(false);
+      setStorageConfigured(false);
       return;
     }
     let cancelled = false;
     getDocumentStorageCapabilities()
       .then((caps) => {
         if (!cancelled) {
+          setStorageConfigured(caps.configured);
           setPresignedSupported(caps.presigned_supported);
           if (caps.max_upload_size_bytes > 0) {
             setMaxUploadBytes(caps.max_upload_size_bytes);
@@ -86,7 +90,10 @@ export function ResumeUploadCard({
         }
       })
       .catch(() => {
-        if (!cancelled) setPresignedSupported(false);
+        if (!cancelled) {
+          setStorageConfigured(false);
+          setPresignedSupported(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -139,18 +146,28 @@ export function ResumeUploadCard({
 
     try {
       let usePresigned = isHostedMode && presignedSupported === true;
-      if (isHostedMode && presignedSupported === null) {
+      let useDirectDocument = isHostedMode && storageConfigured === true && !usePresigned;
+      if (isHostedMode && (presignedSupported === null || storageConfigured === null)) {
         try {
           const caps = await getDocumentStorageCapabilities();
           usePresigned = caps.presigned_supported;
+          useDirectDocument = caps.configured && !caps.presigned_supported;
+          setStorageConfigured(caps.configured);
           setPresignedSupported(caps.presigned_supported);
+          if (caps.max_upload_size_bytes > 0) {
+            setMaxUploadBytes(caps.max_upload_size_bytes);
+          }
         } catch {
           usePresigned = false;
+          useDirectDocument = false;
         }
       }
 
-      if (usePresigned) {
-        const completed = await uploadResumeViaDocumentWorkflow(file, {
+      if (usePresigned || useDirectDocument) {
+        const uploader = usePresigned
+          ? uploadResumeViaDocumentWorkflow
+          : uploadResumeDirectDocument;
+        const completed = await uploader(file, {
           profileId: activeProfileId ?? null,
           onStageChange: (stage) => {
             setState((prev) =>
@@ -162,8 +179,8 @@ export function ResumeUploadCard({
                       stage === "requesting_url"
                         ? "Requesting short-lived private upload URL..."
                         : stage === "uploading"
-                          ? "Uploading directly to encrypted private object storage..."
-                          : "Verifying checksum, extracting text, and archiving encrypted blob...",
+                          ? "Uploading to encrypted private storage..."
+                          : "Verifying, extracting text, and archiving encrypted blob...",
                   },
             );
           },
@@ -211,7 +228,7 @@ export function ResumeUploadCard({
         retryable: true,
       });
     }
-  }, [activeProfileId, isHostedMode, maxUploadBytes, onExtractionComplete, presignedSupported]);
+  }, [activeProfileId, isHostedMode, maxUploadBytes, onExtractionComplete, presignedSupported, storageConfigured]);
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -280,7 +297,7 @@ export function ResumeUploadCard({
           <p className="card__subtitle">
             Accepted formats: <strong>PDF (.pdf)</strong>,{" "}
             <strong>DOCX (.docx)</strong> &middot; Max size:{" "}
-            <strong>10 MB</strong> &middot;{" "}
+            <strong>{formatBytes(maxUploadBytes)}</strong> &middot;{" "}
             {isHostedMode
               ? "Parsed inside your isolated workspace session"
               : "Processed locally only"}

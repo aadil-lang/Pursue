@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request, status
+import logging
+import uuid
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, status
+from fastapi.responses import JSONResponse
 
 from pursue_api.api.routes.profiles import get_owner_id
 from pursue_api.api.schemas.discovery import (
     CrawlRunListResponseSchema,
     CrawlRunResponseSchema,
+    CrawlTriggerAcceptedResponseSchema,
     DeleteSourceResponseSchema,
     DiscoveredJobDetailResponseSchema,
     DiscoveredJobListResponseSchema,
@@ -29,6 +34,7 @@ from pursue_api.domain.discovery import (
 from pursue_api.domain.discovery_service import DiscoveryScheduler, DiscoveryService
 
 router = APIRouter(prefix="/api/v1/discovery", tags=["discovery"])
+logger = logging.getLogger("pursue_api.api.discovery")
 
 
 def get_discovery_service(request: Request) -> DiscoveryService:
@@ -216,23 +222,46 @@ async def delete_source(
     return DeleteSourceResponseSchema(source_id=source_id, deleted=True)
 
 
+async def _dispatch_enqueued_workflow_background(
+    engine: object,
+    *,
+    workflow_id: str,
+    owner_id: str,
+) -> None:
+    """Best-effort post-response execution using detached worker_job principal and DB lease."""
+    try:
+        await engine.process_workflow_by_id(  # type: ignore[attr-defined]
+            workflow_id=workflow_id,
+            owner_id=owner_id,
+            principal=None,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Background workflow dispatch exited early; pending checkpoints remain recoverable.",
+            extra={
+                "workflow_id": workflow_id,
+                "error_type": type(exc).__name__,
+            },
+        )
+
+
 @router.post(
     "/sources/{source_id}/crawl",
-    response_model=CrawlRunResponseSchema,
-    summary="Trigger an authorized manual crawl for a registered source",
+    response_model=CrawlRunResponseSchema | CrawlTriggerAcceptedResponseSchema,
+    summary="Enqueue (hosted 202) or execute (local 200) an authorized manual crawl for a registered source",
 )
 async def trigger_manual_crawl(
     request: Request,
+    background_tasks: BackgroundTasks,
     source_id: str,
     owner_id: str = Depends(get_owner_id),
     service: DiscoveryService = Depends(get_discovery_service),
-) -> CrawlRunResponseSchema:
+) -> CrawlRunResponseSchema | JSONResponse:
     if getattr(request.app.state, "durable_workflows_enabled", False):
-        import uuid as _uuid
-
+        service.get_source(source_id=source_id, owner_id=owner_id)
         engine = request.app.state.workflow_engine
         idem_header = (request.headers.get("Idempotency-Key") or "").strip()
-        idem_key = idem_header[:255] if idem_header else f"manual_crawl:{source_id}:{_uuid.uuid4()}"
+        idem_key = idem_header[:255] if idem_header else f"manual_crawl:{source_id}:{uuid.uuid4()}"
         wf = engine.enqueue(
             owner_id=owner_id,
             profile_id=None,
@@ -242,21 +271,28 @@ async def trigger_manual_crawl(
             input_refs={"source_id": source_id, "trigger_type": "manual"},
         )
         if wf.status in ("pending", "retrying"):
-            exec_res = await engine.process_workflow_by_id(
-                workflow_id=wf.workflow_id, owner_id=owner_id
+            background_tasks.add_task(
+                _dispatch_enqueued_workflow_background,
+                engine,
+                workflow_id=wf.workflow_id,
+                owner_id=owner_id,
             )
-            wf = exec_res.workflow or wf
         crawl_run_id = wf.input_refs.get("crawl_run_id") or wf.result_summary.get(
             "discovery_crawl", {}
         ).get("crawl_run_id")
-        runs = service.list_crawl_runs(source_id=source_id, owner_id=owner_id, limit=10)
-        matched = (
-            next((r for r in runs if r.run_id == crawl_run_id), None)
-            if crawl_run_id
-            else (runs[0] if runs else None)
+        accepted = CrawlTriggerAcceptedResponseSchema(
+            accepted=True,
+            workflow_id=wf.workflow_id,
+            source_id=source_id,
+            workflow_kind=wf.workflow_kind,
+            status=wf.status,
+            deduplicated=wf.deduplicated,
+            crawl_run_id=str(crawl_run_id) if crawl_run_id else None,
         )
-        if matched is not None:
-            return _to_run_schema(matched)
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(),
+        )
 
     run = await service.crawl_source(
         source_id=source_id,

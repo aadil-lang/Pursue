@@ -1,15 +1,18 @@
-"""P2-08A Pre-deployment Security & Operations Hardening Tests.
+"""P2-08A & AWS-Free Operations Security Hardening Tests.
 
 Covers:
-- Hosted dependency pins (`requirements-hosted.txt`) and fail-closed KMS/local-only exclusion guards
+- Hosted dependency pins (`requirements-hosted.txt`) including `vercel-blob` and excluding AWS/GCP/desktop libs
+- Removal of temporary `/api/v1/internal/diagnostics/vercel-oidc` route (`404`) and logging secret redaction
 - Distributed PostgreSQL rate limiting across independent FastAPI instances + outage handling
-- Authenticated account deletion, reauthentication check, crypto-shredding, S3 purge, and retry recovery
-- Durable retention cleanup across sessions, preview tokens, pending uploads (preserving verified docs), and orphans
+- Authenticated account deletion, reauthentication check, crypto-shredding, Vercel Blob purge, and retry recovery
+- Durable retention cleanup across sessions, preview tokens, and verified docs
 - Local SQLCipher mode regression
 """
 
 from __future__ import annotations
 
+import logging
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,28 +24,28 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from pursue_api.core.config import Settings
-from pursue_api.core.exceptions import ConfigurationError, ObjectStorageUnavailableError
+from pursue_api.core.exceptions import ObjectStorageUnavailableError
+from pursue_api.core.logging import JsonFormatter, SensitiveDataFilter, redact_secret_patterns
 from pursue_api.core.rate_limit import RateLimitBackendUnavailableError
-from pursue_api.integrations.kms.aws_kms import AWSKMSProvider
-from pursue_api.integrations.kms.gcp_kms import GCPCloudKMSProvider
+from pursue_api.integrations.kms import EnvKeyringKMSProvider
 from pursue_api.main import create_app
+from pursue_api.persistence.document_repository import DocumentAssetRecord
 
 from tests.test_durable_consent import _hosted_p206_settings
 from tests.test_object_storage import (
     _auth_headers,
     _hosted_p205_settings,
     _seed_tenant,
-    seaweedfs_s3,  # noqa: F401
 )
 from tests.test_postgres_foundation import postgres_cluster  # noqa: F401
 from tests.test_resumes import _build_synthetic_pdf
+from tests.test_vercel_blob_storage import build_mock_vercel_blob_storage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _p208a_settings(
     app_dsn: str,
-    s3_endpoint: str,
     *,
     cron_secret: str = "p208a-cron-secret-0123456789",
     auth_limit: int = 3,
@@ -50,7 +53,7 @@ def _p208a_settings(
     workflows_limit: int = 10,
     reauth_max_age: int = 900,
 ) -> Settings:
-    base = _hosted_p205_settings(app_dsn, s3_endpoint)
+    base = _hosted_p205_settings(app_dsn)
     return base.model_copy(
         update={
             "cron_secret": SecretStr(cron_secret),
@@ -72,7 +75,7 @@ def _p208a_settings(
 # ---------------------------------------------------------------------------
 
 
-def test_hosted_requirements_pins_kms_providers_and_excludes_desktop_libs() -> None:
+def test_hosted_requirements_pins_aws_free_providers_and_excludes_aws_and_desktop_libs() -> None:
     req_path = REPO_ROOT / "apps" / "api" / "requirements-hosted.txt"
     text = req_path.read_text(encoding="utf-8")
     lines = [
@@ -81,25 +84,92 @@ def test_hosted_requirements_pins_kms_providers_and_excludes_desktop_libs() -> N
         if ln.strip() and not ln.strip().startswith("#")
     ]
     joined = "\n".join(lines).lower()
-    assert "boto3>=" in joined
-    assert "google-auth>=" in joined
+    assert "vercel-blob>=" in joined
     assert "cryptography>=" in joined
     assert "psycopg[binary]>=" in joined
     assert "google-genai>=" in joined
+    assert "pyjwt[crypto]>=" in joined
+    assert "boto3" not in joined
+    assert "google-auth" not in joined
     assert "sqlcipher3" not in joined
     assert "keyring" not in joined
 
-    # Unconfigured providers must import safely and fail clearly only if selected without dep/creds.
-    aws = AWSKMSProvider(key_id="arn:aws:kms:us-east-1:111122223333:key/test-key")
-    assert aws.provider_name == "aws_kms"
-    gcp = GCPCloudKMSProvider(
-        key_name="projects/test-proj/locations/us-east1/keyRings/ring/cryptoKeys/kek"
+    kms = EnvKeyringKMSProvider(
+        keys_spec="v1:" + ("a" * 64),
+        active_key_version="v1",
     )
-    assert gcp.provider_name == "gcp_kms"
-    with pytest.raises(ConfigurationError):
-        AWSKMSProvider(key_id="   ")
-    with pytest.raises(ConfigurationError):
-        GCPCloudKMSProvider(key_name="not-a-gcp-resource-path")
+    assert kms.provider_name == "env_keyring"
+
+
+def test_vercel_oidc_diagnostics_endpoint_removed_returns_404(tmp_path: Path) -> None:
+    local_app = create_app(
+        Settings(
+            _env_file=None,
+            env="test",
+            runtime_mode="local",
+            db_path=str(tmp_path / "diag-removed.db"),
+            db_key_provider="in_memory_test",
+            ai_provider="none",
+        )
+    )
+    with TestClient(local_app) as client:
+        tok = local_app.state.api_token_store.get_token().get_secret_value()
+        res = client.get(
+            "/api/v1/internal/diagnostics/vercel-oidc",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert res.status_code == 404
+
+    staging_app = create_app(
+        Settings(
+            _env_file=None,
+            env="test",
+            runtime_mode="vercel_staging",
+            ai_provider="none",
+        )
+    )
+    with TestClient(staging_app) as staging_client:
+        staging_tok = staging_app.state.api_token_store.get_token().get_secret_value()
+        res_staging = staging_client.get(
+            "/api/v1/internal/diagnostics/vercel-oidc",
+            headers={"Authorization": f"Bearer {staging_tok}"},
+        )
+        assert res_staging.status_code == 404
+
+
+def test_logging_and_traceback_redaction_strips_jwt_blob_and_bearer_secrets() -> None:
+    fake_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signaturepart123456"
+    fake_blob_tok = "vercel_blob_rw_storetest123_supersecret999"
+    fake_master = "v1:" + ("b" * 64)
+    msg = (
+        f"Authorization: Bearer {fake_jwt} "
+        f"BLOB_READ_WRITE_TOKEN={fake_blob_tok} "
+        f"PURSUE_MASTER_ENCRYPTION_KEYS={fake_master}"
+    )
+    redacted = redact_secret_patterns(msg)
+    assert fake_jwt not in redacted
+    assert fake_blob_tok not in redacted
+    assert fake_master not in redacted
+
+    formatter = JsonFormatter()
+    filter_obj = SensitiveDataFilter()
+    try:
+        raise RuntimeError(f"leaked secret {fake_blob_tok} / Bearer {fake_jwt}")
+    except RuntimeError as exc:
+        rec = logging.LogRecord(
+            name="pursue_api.test",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="Unhandled failure",
+            args=(),
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+        filter_obj.filter(rec)
+        formatted = formatter.format(rec)
+        assert fake_blob_tok not in formatted
+        assert fake_jwt not in formatted
+        assert "[REDACTED]" in formatted
 
 
 def test_local_mode_rate_limiting_and_account_deletion_preserved(tmp_path: Path) -> None:
@@ -173,7 +243,7 @@ def test_local_mode_rate_limiting_and_account_deletion_preserved(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# 2. Live Docker PostgreSQL 16 + SeaweedFS S3 integration tests
+# 2. Mocked Vercel Blob + Live Docker PostgreSQL 16 integration tests
 # ---------------------------------------------------------------------------
 
 
@@ -249,14 +319,13 @@ def test_hosted_distributed_rate_limiting_across_instances_and_outage_fail_close
 
 
 @pytest.mark.postgres_integration
-@pytest.mark.object_storage_integration
 def test_hosted_account_deletion_crypto_shredding_partial_failure_recovery_and_isolation(
     postgres_cluster: tuple[str, str],
-    seaweedfs_s3: str,
 ) -> None:
     admin_dsn, app_dsn = postgres_cluster
-    settings = _p208a_settings(app_dsn, seaweedfs_s3, auth_limit=20)
-    app = create_app(settings)
+    settings = _p208a_settings(app_dsn, auth_limit=20)
+    blob_storage, _ = build_mock_vercel_blob_storage()
+    app = create_app(settings, object_storage=blob_storage)
     cookie_name = settings.effective_session_cookie_name()
 
     with TestClient(app) as client_a, TestClient(app) as client_b:
@@ -276,32 +345,13 @@ def test_hosted_account_deletion_crypto_shredding_partial_failure_recovery_and_i
             pid = prof.json()["profile_id"]
 
             pdf = _build_synthetic_pdf(["Synthetic Security Resume Content"])
-            intent_resp = cli.post(
-                "/api/v1/documents/upload-intent",
+            uploaded = cli.post(
+                "/api/v1/documents/upload",
                 headers=hdr,
-                json={
-                    "filename": "resume.pdf",
-                    "content_type": "application/pdf",
-                    "declared_size_bytes": len(pdf),
-                    "profile_id": pid,
-                },
+                files={"file": ("resume.pdf", pdf, "application/pdf")},
+                data={"profile_id": pid, "document_kind": "resume_source"},
             )
-            assert intent_resp.status_code == 201, intent_resp.text
-            intent = intent_resp.json()
-            import httpx
-
-            put_resp = httpx.put(
-                intent["upload"]["url"],
-                content=pdf,
-                headers=intent["upload"]["headers"],
-                timeout=10.0,
-            )
-            assert put_resp.status_code in (200, 201, 204)
-            comp = cli.post(
-                f"/api/v1/documents/{intent['document']['document_id']}/complete",
-                headers=hdr,
-            )
-            assert comp.status_code == 200
+            assert uploaded.status_code == 201, uploaded.text
 
         # Seed a shared Zone A public source to ensure account deletion never deletes Zone A data.
         src_b = client_b.post(
@@ -417,14 +467,13 @@ def test_hosted_account_deletion_crypto_shredding_partial_failure_recovery_and_i
 
 
 @pytest.mark.postgres_integration
-@pytest.mark.object_storage_integration
 def test_hosted_retention_cleanup_preserves_verified_docs_and_reconciles_orphans(
     postgres_cluster: tuple[str, str],
-    seaweedfs_s3: str,
 ) -> None:
     admin_dsn, app_dsn = postgres_cluster
-    settings = _p208a_settings(app_dsn, seaweedfs_s3)
-    app = create_app(settings)
+    settings = _p208a_settings(app_dsn)
+    blob_storage, _ = build_mock_vercel_blob_storage()
+    app = create_app(settings, object_storage=blob_storage)
     cookie_name = settings.effective_session_cookie_name()
 
     with TestClient(app) as client:
@@ -440,46 +489,60 @@ def test_hosted_retention_cleanup_preserves_verified_docs_and_reconciles_orphans
         pdf = _build_synthetic_pdf(["Verified Document Must Survive Retention Cleanup"])
 
         # A. Verified/processed document whose old upload_intent_expires_at is expired -> MUST SURVIVE!
-        intent_ok_resp = client.post(
-            "/api/v1/documents/upload-intent",
+        ok_resp = client.post(
+            "/api/v1/documents/upload",
             headers=hdrs,
-            json={"filename": "verified.pdf", "content_type": "application/pdf", "declared_size_bytes": len(pdf), "profile_id": pid},
+            files={"file": ("verified.pdf", pdf, "application/pdf")},
+            data={"profile_id": pid, "document_kind": "resume_source"},
         )
-        assert intent_ok_resp.status_code == 201, intent_ok_resp.text
-        intent_ok = intent_ok_resp.json()
-        ok_doc_id = intent_ok["document"]["document_id"]
-        import httpx
-
-        httpx.put(intent_ok["upload"]["url"], content=pdf, headers=intent_ok["upload"]["headers"], timeout=10.0)
-        comp_ok = client.post(f"/api/v1/documents/{ok_doc_id}/complete", headers=hdrs).json()
+        assert ok_resp.status_code == 201, ok_resp.text
+        ok_doc_id = ok_resp.json()["document"]["document_id"]
 
         # Attach an expired ephemeral download key onto verified doc -> key should clear, doc stay processed!
         eph_key = f"v1/dl/{sess.context.tenant_id}/{ok_doc_id}/stale_tmp"
         app.state.object_storage.put_object(eph_key, b"temp-dl", content_type="application/pdf")
 
-        # B. Abandoned pending upload past grace window -> MUST EXPIRE & REMOVE STAGING OBJECT!
-        intent_ab_resp = client.post(
-            "/api/v1/documents/upload-intent",
-            headers=hdrs,
-            json={"filename": "abandoned.pdf", "content_type": "application/pdf", "declared_size_bytes": len(pdf), "profile_id": pid},
+        # B. Seed an abandoned pending upload record via DocumentRepository (with encrypted payload + staging blob) past grace window -> MUST EXPIRE & PURGE!
+        ab_doc_id = str(uuid.uuid4())
+        ab_stg_key = f"v1/stg/{sess.context.tenant_id}/{ab_doc_id}/abandoned"
+        app.state.object_storage.put_object(ab_stg_key, b"%PDF-abandoned", content_type="application/pdf")
+        past = datetime.now(timezone.utc) - timedelta(hours=3)
+        past_iso = past.isoformat()
+        app.state.document_service._repository.create_document(  # noqa: SLF001
+            DocumentAssetRecord(
+                document_id=ab_doc_id,
+                owner_id=str(sess.context.tenant_id),
+                profile_id=pid,
+                prep_id=None,
+                document_kind="resume_source",
+                storage_provider="vercel_blob",
+                storage_bucket="vercel-blob",
+                staging_object_key=ab_stg_key,
+                encrypted_object_key=None,
+                ephemeral_download_key=None,
+                ephemeral_download_expires_at=None,
+                upload_state="pending_upload",
+                content_type="application/pdf",
+                original_filename="abandoned.pdf",
+                expected_size_bytes=len(pdf),
+                expected_sha256=None,
+                actual_size_bytes=None,
+                actual_sha256=None,
+                blob_encryption_key_version=None,
+                upload_intent_expires_at=past_iso,
+                created_at=past_iso,
+                updated_at=past_iso,
+            ),
+            principal=sess.context.principal,
         )
-        assert intent_ab_resp.status_code == 201, intent_ab_resp.text
-        intent_abandoned = intent_ab_resp.json()
-        ab_doc_id = intent_abandoned["document"]["document_id"]
-        httpx.put(intent_abandoned["upload"]["url"], content=pdf, headers=intent_abandoned["upload"]["headers"], timeout=10.0)
 
         # Age timestamps directly in Postgres.
-        past = datetime.now(timezone.utc) - timedelta(hours=3)
         with psycopg.connect(admin_dsn) as conn:
             conn.execute(
                 "UPDATE document_assets SET upload_intent_expires_at = %s, ephemeral_download_key = %s, ephemeral_download_expires_at = %s WHERE id = %s;",
                 (past, eph_key, past, uuid.UUID(ok_doc_id)),
             )
-            conn.execute(
-                "UPDATE document_assets SET upload_intent_expires_at = %s WHERE id = %s;",
-                (past, uuid.UUID(ab_doc_id)),
-            )
-            # Also seed expired ai_preview_token and expired auth_session row.
+            # Also seed expired ai_preview_token row.
             conn.execute(
                 """
                 INSERT INTO ai_preview_tokens (

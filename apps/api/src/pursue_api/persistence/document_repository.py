@@ -37,7 +37,7 @@ class DocumentAssetRecord:
     profile_id: str | None
     prep_id: str | None
     document_kind: DocumentKind
-    storage_provider: Literal["local_filesystem", "s3_compatible"]
+    storage_provider: Literal["local_filesystem", "vercel_blob"]
     storage_bucket: str
     staging_object_key: str | None
     encrypted_object_key: str | None

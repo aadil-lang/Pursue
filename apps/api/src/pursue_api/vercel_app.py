@@ -1,11 +1,11 @@
-"""Vercel Python ASGI entrypoint for Phase 2 Step P2-00 staging verification."""
+"""Vercel Python ASGI entrypoint configured for hosted Neon PostgreSQL mode."""
 
 from __future__ import annotations
 
 import os
 
-# Enforce hosted staging defaults unless explicitly overridden by Vercel environment.
-os.environ.setdefault("PURSUE_RUNTIME_MODE", "vercel_staging")
+# Enforce hosted production/preview PostgreSQL defaults unless explicitly overridden.
+os.environ.setdefault("PURSUE_RUNTIME_MODE", "hosted_postgres")
 os.environ.setdefault("PURSUE_ENV", "production")
 
 from pursue_api.core.config import Settings  # noqa: E402

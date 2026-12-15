@@ -25,10 +25,12 @@
       "destination": { "service": "web" }
     }
   ],
-  "crons": [
-    {
+  "schedules": {
+    "workflow-recovery-tick": {
+      "schedule": "0 * * * *",
+      "jitter": 15,
       "path": "/api/v1/workflows/cron/tick",
-      "schedule": "0 6 * * *"
+      "requestMethod": "GET"
     }
-  ]
+  }
 }

@@ -4,12 +4,42 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
 REDACTED = "[REDACTED]"
+
+_SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Compact JWS / JWT tokens (header.payload.signature)
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        REDACTED,
+    ),
+    # Vercel Blob read/write tokens
+    (re.compile(r"\bvercel_blob_rw_[A-Za-z0-9_]+\b"), REDACTED),
+    # Named credential / token key=value, key: value, or query-string pairs
+    (
+        re.compile(
+            r"(?i)((?:BLOB_READ_WRITE_TOKEN|PURSUE_MASTER_ENCRYPTION_KEYS|"
+            r"x-vercel-oidc-token|session_token|Authorization)\s*[:=]\s*['\"]?(?:Bearer\s+)?)"
+            r"([^\s'\",}&;\]]+)"
+        ),
+        rf"\1{REDACTED}",
+    ),
+    # Bearer tokens
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), rf"\1{REDACTED}"),
+)
+
+
+def redact_secret_patterns(text: str) -> str:
+    """Scrub JWTs, Vercel Blob tokens, encryption keys, session tokens, and Bearer secrets."""
+    sanitized = text
+    for pattern, replacement in _SECRET_TEXT_PATTERNS:
+        sanitized = pattern.sub(replacement, sanitized)
+    return sanitized
 
 request_id_ctx: ContextVar[str | None] = ContextVar("pursue_request_id", default=None)
 
@@ -192,9 +222,11 @@ def sanitize_value(value: Any) -> Any:
         return sanitized
     if isinstance(value, (list, tuple)):
         return [sanitize_value(item) for item in value]
-    if isinstance(value, (str, int, float, bool)) or value is None:
+    if isinstance(value, str):
+        return redact_secret_patterns(value)
+    if isinstance(value, (int, float, bool)) or value is None:
         return value
-    return str(value)
+    return redact_secret_patterns(str(value))
 
 
 class SensitiveDataFilter(logging.Filter):
@@ -224,7 +256,7 @@ class JsonFormatter(logging.Formatter):
             "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_secret_patterns(record.getMessage()),
             "request_id": getattr(record, "request_id", None),
         }
 
@@ -241,7 +273,7 @@ class JsonFormatter(logging.Formatter):
             payload["extra"] = extra_fields
 
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = redact_secret_patterns(self.formatException(record.exc_info))
 
         return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
 
